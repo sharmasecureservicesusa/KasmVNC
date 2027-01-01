@@ -1,0 +1,107 @@
+#!/bin/bash
+#
+# dev-run-inside-docker — bring up the freshly-built KasmVNC for hand-off to a
+# developer. Runs as the *entrypoint* of a detached dev container so the whole
+# multi-step launch stays a single `docker run` (auto-approvable, no `bash -lc`).
+#
+# It (1) generates a self-signed cert, (2) sets a static web BasicAuth login
+# (kasm_user / kasmRulez), (3) starts the just-built Xvnc on :1 over HTTPS, and
+# (4) launches an xfce4 desktop into it. The server is reachable from the host
+# at https://127.0.0.1:6901 once the container's 6901 is published.
+#
+# Run it (from the host repo checkout) as:
+#   docker kill kasmvnc_dev 2>/dev/null   # stop a previous session, if any
+#   docker run -d --rm --name kasmvnc_dev -v ./:/src -p 6901:6901 \
+#     --group-add video --group-add render \
+#     --entrypoint /src/builder/dev-run-inside-docker kasmvnc:dev
+#
+set -euo pipefail
+
+XVNC=/src/xorg.build/bin/Xvnc          # the freshly-built binary (NOT /usr/bin/Xvnc)
+HTTPD=/src/kasmweb/dist                # the freshly-built frontend
+DISPLAY_NUM="${DISPLAY_NUM:-:1}"       # override with -e DISPLAY_NUM=:N
+PORT="${PORT:-6901}"                   # override with -e PORT=...
+XVNC_EXTRA_ARGS="${XVNC_EXTRA_ARGS:-}" # e.g. -e XVNC_EXTRA_ARGS="-videoCodec h264"
+LOGIN_USER=kasm_user
+LOGIN_PASS=kasmRulez
+CERT="$HOME/.vnc/self.pem"
+
+if [ ! -x "$XVNC" ]; then
+  echo "ERROR: $XVNC not found — run builder/build.sh first." >&2
+  exit 1
+fi
+
+# 1. Self-signed cert for the HTTPS websocket (idempotent).
+mkdir -p "$HOME/.vnc"
+if [ ! -f "$CERT" ]; then
+  openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+    -keyout "$CERT" -out "$CERT" \
+    -subj "/C=US/ST=VA/L=None/O=None/OU=DoFu/CN=kasm/emailAddress=none@none.none"
+fi
+
+# 2. Static web BasicAuth login (written to ~/.kasmpasswd, the KasmPasswordFile default).
+echo -e "${LOGIN_PASS}\n${LOGIN_PASS}\n" | kasmvncpasswd -u "$LOGIN_USER" -w "$HOME/.kasmpasswd"
+
+# 3a. Export the accessibility (AT-SPI) stack session-wide, BEFORE the desktop
+#     starts, so every app launched in the session (Thunderbird and other
+#     Mozilla/GTK/Qt apps) exposes its fields to vncAtSpi.c without per-launcher
+#     patching. Chrome additionally needs the --force-renderer-accessibility flag
+#     from its /usr/bin/chrome wrapper patch below (env alone isn't enough there).
+export GNOME_ACCESSIBILITY=1
+export GTK_MODULES=gail:atk-bridge
+export QT_ACCESSIBILITY=1
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+
+# 3. Start the just-built server over HTTPS. BasicAuth stays on (no -disableBasicAuth);
+#    SecurityTypes None means the web login is the only gate.
+#    To test DLP regions, add via XVNC_EXTRA_ARGS (a commented line inside the
+#    continuation below would end the command early):
+#      -DLP_Region 0%,0%,0%,10% -DLP_RegionAllowClick 1 -DLP_RegionAllowRelease 0
+"$XVNC" -interface 0.0.0.0 -PublicIP 127.0.0.1 \
+  -RectThreads 0 -Log '*:stdout:30,VNCSConnST:stdout:100' \
+  -videoCodec h264 \
+  -httpd "$HTTPD" -sslOnly 1 -SecurityTypes None \
+  -websocketPort "$PORT" -FreeKeyMappings \
+  -cert "$CERT" -key "$CERT" ${XVNC_EXTRA_ARGS} "$DISPLAY_NUM" &
+
+# 3b. Convenience alias: `chrome` launches Google Chrome with the accessibility
+#     (AT-SPI) stack enabled, so KasmVNC's text-field detection (vncAtSpi.c) can
+#     see its inputs. Chrome exposes nothing over AT-SPI without these.
+if ! grep -q 'alias chrome=' "$HOME/.bashrc" 2>/dev/null; then
+  cat >> "$HOME/.bashrc" <<'EOF'
+
+# KasmVNC dev: run Chrome with AT-SPI accessibility enabled for text-field detection.
+alias chrome='GTK_MODULES=gail:atk-bridge QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 SAL_ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1 google-chrome --force-renderer-accessibility --no-sandbox --disable-dev-shm-usage'
+EOF
+fi
+
+# 3c. Patch Chrome's .desktop launchers so the menu/panel icons also start with
+#     accessibility enabled (the `chrome` alias only covers terminal launches).
+#     Handle the `-stable` binary name first so the plain match can't glue the
+#     flags onto it; anchoring on ^Exec= keeps this idempotent.
+A11Y_ENV='env GTK_MODULES=gail:atk-bridge QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 SAL_ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1'
+A11Y_FLAGS='--force-renderer-accessibility --no-sandbox --disable-dev-shm-usage'
+for desktop in /usr/share/applications/google-chrome.desktop /usr/share/applications/com.google.Chrome.desktop; do
+  [ -f "$desktop" ] || continue
+  sudo sed -i \
+    -e "s#^Exec=/usr/bin/google-chrome-stable#Exec=${A11Y_ENV} /usr/bin/google-chrome-stable ${A11Y_FLAGS}#" \
+    -e "s#^Exec=/usr/bin/google-chrome#Exec=${A11Y_ENV} /usr/bin/google-chrome ${A11Y_FLAGS}#" \
+    "$desktop"
+done
+
+# 3d. Patch the Kasm Chrome wrapper (/usr/bin/chrome) - the canonical launcher
+#     the taskbar/default-app uses. It otherwise starts Chrome with no a11y env
+#     or flags, so AT-SPI sees nothing and URL-bar taps never work. Idempotent:
+#     the matched substring no longer exists after the first rewrite.
+if [ -f /usr/bin/chrome ]; then
+  sudo sed -i \
+    "s#/opt/google/chrome/google-chrome --password-store=basic#${A11Y_ENV} /opt/google/chrome/google-chrome --force-renderer-accessibility --disable-dev-shm-usage --password-store=basic#g" \
+    /usr/bin/chrome
+fi
+
+# 4. Launch the desktop into the new display.
+sleep 2
+DISPLAY="$DISPLAY_NUM" dbus-launch xfce4-session &
+
+# Keep the container in the foreground, tied to the server's lifetime.
+wait

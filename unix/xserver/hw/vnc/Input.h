@@ -25,16 +25,24 @@
 
 #include <stdlib.h>
 #include <X11/X.h>
+#include "stdbool.h"
+#include <rfb/touchTypes.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void vncInitInputDevice(void);
+void vncInitInputDevice(bool freeKeyMappings);
 
-void vncPointerButtonAction(int buttonMask);
+void vncPointerButtonAction(int buttonMask, const unsigned char skipclick,
+                            const unsigned char skiprelease);
 void vncPointerMove(int x, int y);
+void vncPointerMoveRelative(int x, int y, int absx, int absy);
+
+void vncScroll(int x, int y);
 void vncGetPointerPos(int *x, int *y);
+
+void vncTouchEvent(int x, int y, int type, unsigned int id);
 
 void vncKeyboardEvent(KeySym keysym, unsigned xtcode, int down);
 
@@ -55,7 +63,8 @@ KeyCode vncKeysymToKeycode(KeySym keysym, unsigned state, unsigned *new_state);
 
 int vncIsAffectedByNumLock(KeyCode keycode);
 
-KeyCode vncAddKeysym(KeySym keysym, unsigned state);
+KeyCode vncAddKeysym(KeySym keysym, unsigned state, unsigned int *needfree, bool freeKeys);
+void vncRemoveKeycode(unsigned keycode);
 
 #ifdef __cplusplus
 }

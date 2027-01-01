@@ -26,15 +26,17 @@
 
 #include <sys/time.h>
 
-#include <rfb/EncCache.h>
-#include <rfb/SDesktop.h>
-#include <rfb/VNCServer.h>
-#include <rfb/LogWriter.h>
+#include <network/Socket.h>
 #include <rfb/Blacklist.h>
 #include <rfb/Cursor.h>
-#include <rfb/Timer.h>
-#include <network/Socket.h>
+#include <rfb/EncCache.h>
+#include <rfb/LogWriter.h>
+#include <rfb/SDesktop.h>
 #include <rfb/ScreenSet.h>
+#include <rfb/Timer.h>
+#include <rfb/VNCServer.h>
+#include <rfb/encoders/EncoderProbe.h>
+#include <string>
 
 namespace rfb {
 
@@ -48,10 +50,14 @@ namespace rfb {
                       public Timer::Callback,
                       public network::SocketServer {
   public:
+    constexpr static int FIRST_SCREENSHOT_INTERVAL_MS = 5000;
+    constexpr static int SCREENSHOT_INTERVAL_MS = 60000;
+    constexpr static int STATS_INTERVAL_MS = 1000;
+    constexpr static int RESIZE_SETTLE_INTERVAL_MS = 4000;
     // -=- Constructors
 
     //   Create a server exporting the supplied desktop.
-    VNCServerST(const char* name_, SDesktop* desktop_);
+    VNCServerST(const char* name_, SDesktop* desktop_, const video_encoders::EncoderProbe &encoder_probe);
     virtual ~VNCServerST();
 
 
@@ -94,13 +100,21 @@ namespace rfb {
     virtual void setPixelBuffer(PixelBuffer* pb, const ScreenSet& layout);
     virtual void setPixelBuffer(PixelBuffer* pb);
     virtual void setScreenLayout(const ScreenSet& layout);
-    virtual PixelBuffer* getPixelBuffer() const { return pb; }
-    virtual void serverCutText(const char* str, int len);
+    virtual PixelBuffer* getPixelBuffer() const { if (DLPRegion.enabled && blackedpb) return blackedpb; else return pb; }
+    virtual void announceClipboard(bool available);
+
+    void announceTextInputFocus(bool focused, bool tapped, uint32_t touchId, const Rect &caret, const Rect &field);
+    void announceTextInputFields(const std::vector<Rect> &fields);
+    virtual void clearBinaryClipboardData();
+    virtual void sendBinaryClipboardData(const char* mime, const unsigned char *data,
+                                         const unsigned len);
+    virtual void getBinaryClipboardData(const char *mime, const unsigned char **ptr,
+                                        unsigned *len);
     virtual void add_changed(const Region &region);
     virtual void add_copied(const Region &dest, const Point &delta);
     virtual void setCursor(int width, int height, const Point& hotspot,
-                           const rdr::U8* data);
-    virtual void setCursorPos(const Point& p);
+                           const rdr::U8* data, const bool resizing = false);
+    virtual void setCursorPos(const Point& p, bool warped);
     virtual void setLEDState(unsigned state);
 
     virtual void bell();
@@ -143,7 +157,7 @@ namespace rfb {
     // the connection.
     enum queryResult { ACCEPT, REJECT, PENDING };
     struct QueryConnectionHandler {
-      virtual ~QueryConnectionHandler() {}
+      virtual ~QueryConnectionHandler() = default;
       virtual queryResult queryConnection(network::Socket* sock,
                                           const char* userName,
                                           char** reason) = 0;
@@ -186,12 +200,30 @@ namespace rfb {
     bool getDisable() { return disableclients;};
     void setDisable(bool disable) { disableclients = disable;};
 
+    void setAPIMessager(network::GetAPIMessager *msgr) { apimessager = msgr; }
+
+    void handleClipboardAnnounce(VNCSConnectionST* client, bool available);
+    void handleClipboardAnnounceBinary(VNCSConnectionST* client, const unsigned num,
+                                       const char mimes[][32]);
+
+    void refreshClients();
+    void sendUnixRelayData(const char name[], const unsigned char *buf, const unsigned len);
+
+    enum UserActionType {Join, Leave};
+    void notifyUserAction(const VNCSConnectionST* newConnection, std::string& user_name, const UserActionType action_type);
+
+    // Compute whether a pointer click/release at the given framebuffer
+    // position should be suppressed by the DLP region policy.
+    void getDLPRegionSkipFlags(const Point& pos,
+                               bool& skipclick, bool& skiprelease) const;
+
   protected:
 
     friend class VNCSConnectionST;
+    friend class WebRTCController;
 
     // Timer callbacks
-    virtual bool handleTimeout(Timer* t);
+    bool handleTimeout(Timer* t) override;
 
     // - Internal methods
 
@@ -206,6 +238,7 @@ namespace rfb {
     bool desktopStarted;
     int blockCounter;
     PixelBuffer* pb;
+    ManagedPixelBuffer *blackedpb;
     ScreenSet screenLayout;
     unsigned int ledState;
 
@@ -213,6 +246,8 @@ namespace rfb {
 
     std::list<VNCSConnectionST*> clients;
     VNCSConnectionST* pointerClient;
+    VNCSConnectionST* clipboardClient;
+    std::list<VNCSConnectionST*> clipboardRequestors;
     std::list<network::Socket*> closingSockets;
 
     static EncCache encCache;
@@ -232,12 +267,19 @@ namespace rfb {
     void stopFrameClock();
     int msToNextUpdate();
     void writeUpdate();
+    void blackOut();
     Region getPendingRegion();
     const RenderedCursor* getRenderedCursor();
+
+    std::vector<SessionInfo>  getSessionUsers();
+    void updateSessionUsersList();
 
     void notifyScreenLayoutChange(VNCSConnectionST *requester);
 
     bool getComparerState();
+    bool checkClientOwnerships();
+
+    void updateWatermark();
 
     QueryConnectionHandler* queryConnectionHandler;
     KeyRemapper* keyRemapper;
@@ -249,8 +291,32 @@ namespace rfb {
     bool disableclients;
 
     Timer frameTimer;
+    Timer screenshotTimer;
+    Timer statsTimer;
 
-    int inotifyfd;
+    int inotify_fd{-1};
+
+    network::GetAPIMessager *apimessager;
+
+    rdr::U8 trackingFrameStats;
+    char trackingClient[128];
+
+    struct {
+        bool enabled;
+        int x1, y1, x2, y2;
+        bool percents;
+        rdr::U16 pcx1, pcy1, pcx2, pcy2;
+    } DLPRegion;
+
+    void translateDLPRegion(rdr::U16 &x1, rdr::U16 &y1, rdr::U16 &x2, rdr::U16 &y2) const;
+
+    rdr::U32 clipboardId;
+
+    void checkAPIMessages(network::GetAPIMessager *apimessager,
+                          rdr::U8 &trackingFrameStats, char trackingClient[]);
+
+    bool sendWatermark;
+    const video_encoders::EncoderProbe &encoder_probe;
   };
 
 };

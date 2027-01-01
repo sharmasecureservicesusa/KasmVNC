@@ -1,9 +1,9 @@
 .TH Xvnc 1 "" "KasmVNC" "Virtual Network Computing"
 .SH NAME
-Xvnc \- the X VNC server 
+Xvnc \- the X VNC server
 .SH SYNOPSIS
 .B Xvnc
-.RI [ options ] 
+.RI [ options ]
 .RI : display#
 .SH DESCRIPTION
 .B Xvnc
@@ -50,7 +50,7 @@ depth 16 is RGB565 and for depth 24 and 32 is RGB888.
 Listen on interface. By default Xvnc listens on all available interfaces.
 .
 .TP
-.B \-inetd 
+.B \-inetd
 This significantly changes Xvnc's behaviour so that it can be launched from
 inetd.  See the section below on usage with inetd.
 .
@@ -89,6 +89,11 @@ Use IPv4 for incoming and outgoing connections. Default is on.
 Use IPv6 for incoming and outgoing connections. Default is on.
 .
 .TP
+.B \-UnixRelay \fIname:path\fP
+Create a local named unix socket, for relaying data. May be given multiple times.
+Example: -UnixRelay audio:/tmp/audiosock
+.
+.TP
 .B \-rfbunixpath \fIpath\fP
 Specifies the path of a Unix domain socket on which Xvnc listens for
 connections from viewers, instead of listening on a TCP port.
@@ -110,6 +115,11 @@ Run a mini-HTTP server which serves files from the given directory.  Normally
 the directory will contain the kasmweb client. It will use the websocket port.
 .
 .TP
+.B \-http-header \fIheader=val\fP
+Append this header to all HTTP responses (file and API). May be given multiple
+times.
+.
+.TP
 .B \-rfbauth \fIpasswd-file\fP, \-PasswordFile \fIpasswd-file\fP
 Password file for VNC authentication.  There is no default, you should
 specify the password file explicitly.  Password file should be created with
@@ -122,13 +132,71 @@ Password file for BasicAuth, created with the \fBkasmvncpasswd\fP utility.
 Default \fI~/.kasmpasswd\fP.
 .
 .TP
-.B \-AcceptCutText
-Accept clipboard updates from clients. Default is on.
+.B \-PublicIP \fImy-ip\fP
+The server's public IP. WebRTC advertises each host ICE candidate with this
+address as well (NAT 1:1), so a server behind a port-forwarding NAT is reachable
+without STUN. A loopback address disables this. If not set, will be queried via
+the internet.
+Default unset.
 .
 .TP
-.B \-MaxCutText \fIbytes\fP
-The maximum size of a clipboard update that will be accepted from a client.
-Default is \fB262144\fP.
+.B \-StunServer \fIsrv\fP
+Use this STUN server for querying the server's public IP and as the STUN server given to
+WebRTC peer connections (server and browser). \fIsrv\fP is
+\fIhostname\fP[:\fIport\fP] or stun:\fIhostname\fP[:\fIport\fP] (port 3478 when
+omitted); stuns:, turn: and turns: are rejected. If not set or \fBauto\fP, a
+hardcoded list of STUN servers is used.
+Default unset.
+.
+.TP
+.B \-udpFullFrameFrequency \fIframes\fP
+Resend the whole framebuffer every N updates while image rects ride the WebRTC DataChannel, so lost rects heal. 0 to disable. Default \fI0\fP.
+.
+.TP
+.B \-TurnServer \fIurl\fP[,\fIurl\fP...]
+TURN relays offered to WebRTC peers when direct (host/srflx) ICE candidates
+cannot pair. Each entry is a \fIturn:\fP or \fIturns:\fP URL or a bare host, with an
+optional port and \fI?transport=udp\fP or \fI?transport=tcp\fP, e.g.
+\fIturn:turn.example.com:3478,turns:turn.example.com:443?transport=tcp\fP.
+Browsers use every entry; the server's own ICE agent uses UDP relays only.
+Requires \fB\-TurnUsername\fP and \fB\-TurnCredentialFile\fP. Default unset.
+.
+.TP
+.B \-TurnUsername \fIname\fP
+Username for the \fB\-TurnServer\fP relays.
+.
+.TP
+.B \-TurnCredentialFile \fIpath\fP
+File holding the \fB\-TurnServer\fP credential. It must be a regular file with no
+group or other permissions; trailing newlines are ignored. The credential is
+never accepted on the command line, where \fBps\fP would expose it.
+\fBvncserver\fP writes this file from \fInetwork.udp.turn_credential\fP.
+.
+.TP
+.B \-TurnCredentialUrl \fIhttps-url\fP
+Fetch short-lived TURN credentials from this HTTPS endpoint, authorized with the
+JWT in the \fBKASM_API_JWT\fP environment variable. The response supplies the
+relay URLs, username, credential and expiry. Credentials are refreshed at half
+their remaining lifetime; a failed refresh keeps unexpired credentials and
+retries after 30 seconds, and expired credentials fall back to direct/STUN
+connectivity. Overrides the static TURN settings. Default unset.
+.
+.TP
+.B \-TurnCredentialCaFile \fIpath\fP
+CA bundle used to verify \fB\-TurnCredentialUrl\fP instead of the system trust store.
+.
+.TP
+.B \-TurnCredentialSkipVerify
+Disable TLS certificate verification for \fB\-TurnCredentialUrl\fP. Default off.
+.
+.TP
+.B \-ForceTurn
+Restrict browsers to TURN relay candidates while TURN credentials are available,
+for testing relay connectivity. Default off.
+.
+.TP
+.B \-AcceptCutText
+Accept clipboard updates from clients. Default is on.
 .
 .TP
 .B \-SendCutText
@@ -137,7 +205,7 @@ Send clipboard changes to clients. Default is on.
 .TP
 .B \-SendPrimary
 Send the primary selection and cut buffer to the server as well as the
-clipboard selection. Default is on.
+clipboard selection. Default is off.
 .
 .TP
 .B \-AcceptPointerEvents
@@ -224,6 +292,8 @@ Default \fB-1\fP.
 .B \-WebpVideoQuality \fInum\fP
 The WEBP quality to use when in video mode.
 Default \fB-1\fP.
+.
+.TP
 .B \-MaxVideoResolution \fI1920x1080\fP
 When in video mode, downscale the screen to max this size. Keeps aspect ratio.
 Default \fB1920x1080\fP.
@@ -262,6 +332,15 @@ be either \fB0\fP (off), \fB1\fP (always) or \fB2\fP (auto). Default is
 \fB2\fP.
 .
 .TP
+.B \-hw3d
+Enable hardware 3d acceleration. Default is software (llvmpipe usually).
+.
+.TP
+.B \-drinode \fIpath\fP
+Use another path instead of /dev/dri/renderD128. You may need this if you have
+more than one GPU.
+.
+.TP
 .B \-ZlibLevel \fIlevel\fP
 Zlib compression level for ZRLE encoding (it does not affect Tight encoding).
 Acceptable values are between 0 and 9.  Default is to use the standard
@@ -280,18 +359,37 @@ Kasm exposes a few settings to the client the standard VNC does not.
 This param lets the server ignore those.
 .
 .TP
+.B \-DLP_Region \fIx1,y1,x2,y2\fP
+Black out anything outside this region. x1,y1 is the upper-left corner,
+and x2,y2 the lower-left. In addition to absolute pixel values, percentages
+are allowed, zero means "default", and a negative number means "border".
+.
+.TP
+.B \-DLP_RegionAllowClick \fIbool\fP
+Allow clicks inside the blacked-out region.
+.
+.TP
+.B \-DLP_RegionAllowRelease \fIbool\fP
+Allow click releases inside the blacked-out region.
+.
+.TP
 .B \-DLP_ClipSendMax \fIbytes\fP
-Limit clipboard bytes to send to clients in one transaction. Default 10,000.
+Limit clipboard bytes to send to clients in one transaction. Default 0.
 0 disables the limit, use \fBSendCutText\fP to disable clipboard sending entirely.
 .
 .TP
 .B \-DLP_ClipAcceptMax \fIbytes\fP
-Limit clipboard bytes to receive from clients in one transaction. Default 10,000.
+Limit clipboard bytes to receive from clients in one transaction. Default 0.
 0 disables the limit, use \fBAcceptCutText\fP to disable clipboard receiving entirely.
 .
 .TP
 .B \-DLP_ClipDelay \fIms\fP
-This many milliseconds must pass between clipboard actions. Default 1000.
+This many milliseconds must pass between clipboard actions. Default 0, 0 disables the limit.
+.
+.TP
+.B \-DLP_ClipTypes \fIa,b\fP
+Allowed binary clipboard mimetypes, separated by commas. Default
+chromium/x-web-custom-data,text/html,image/png
 .
 .TP
 .B \-DLP_KeyRateLimit \fIkeys-per-second\fP
@@ -301,6 +399,58 @@ Reject keyboard presses over this many per second. Default 0 (disabled).
 .B \-DLP_Log \fIoff/info/verbose\fP
 Log clipboard and keyboard actions. Info logs just clipboard direction and size,
 verbose adds the contents for both.
+.
+.TP
+.B \-DLP_WatermarkImage \fIpath/to/file.png\fP
+Add a watermark. The PNG file should be greyscale, black is treated as transparent
+and white as opaque.
+.
+.TP
+.B \-DLP_WatermarkLocation \fIx,y\fP
+Place the watermark at this position from the corner. Positive numbers are from top-left,
+negative from bottom-right. Negative numbers count from the bottom-right edge of the image.
+If not set, the watermark will be centered. Cannot be used together with repeat.
+.
+.TP
+.B \-DLP_WatermarkRepeatSpace \fInum\fP
+If set, repeat the watermark over the entire image, with \fBnum\fP pixels between
+repetitions. Cannot be used together with location.
+.
+.TP
+.B \-DLP_WatermarkTint \fIr,g,b,a\fP
+Tint the greyscale watermark by this color. Default is 255,255,255,255 - full white.
+The color components can be used to colorize the greyscale watermark, and the alpha
+can be used to make it fainter.
+.
+.TP
+.B \-DLP_WatermarkText \fI"foo %H:%M"\fP
+Instead of an image, render this text as the watermark. Takes time formatting options
+for \fBstrftime\fP.
+.
+.TP
+.B \-DLP_WatermarkTextAngle \fIangle\fP
+Rotate the text by this many degrees, increasing clockwise. Default \fB0\fP.
+.
+.TP
+.B \-DLP_WatermarkFont \fI/path/to/font.ttf\fP
+Use a different font for -DLP_WatermarkText than the bundled one. TTF and OTF fonts
+are accepted.
+.
+.TP
+.B \-DLP_WatermarkFontSize \fI48\fP
+Font size for -DLP_WatermarkText. Default \fI48\fP.
+.
+.TP
+.B \-DLP_WatermarkTimeOffset \fI0\fP
+Time offset from UTC, hours. Default \fI0\fP.
+.
+.TP
+.B \-DLP_WatermarkTimeOffsetMinutes \fI0\fP
+Time offset from UTC, minutes. Default \fI0\fP.
+.
+.TP
+.B \-selfBench
+Run a set of self-benchmarks and exit.
 .
 .TP
 .B \-noWebsocket
@@ -325,9 +475,9 @@ are in the same file, use \fB-cert\fP.
 Require SSL for websocket connections. Default off, non-SSL allowed.
 .
 .TP
-.B \-basicAuth \fIuser:pass\fP
-Username and password for websocket connections. Default empty, no authentication required.
-If the password is empty, read it from the \fB-KasmPasswordFile\fP.
+.B \-disableBasicAuth
+Disable basic auth for websocket connections. Default enabled, details read from
+the \fB-KasmPasswordFile\fP.
 .
 .TP
 .B \-SecurityTypes \fIsec-types\fP
@@ -372,7 +522,16 @@ See the GnuTLS manual for possible values. Default is \fBNORMAL\fP.
 .TP
 .B \-BlacklistThreshold \fIcount\fP
 The number of unauthenticated connection attempts allowed from any individual
-host before that host is black-listed.  Default is 5.
+host before that host is black-listed.  Default is 5. Set to 0 to disable.
+For WebSocket connections, the host address is the first value in the
+\fBX-Forwarded-For\fP header when that value is a valid IP address. If the
+header is absent or its first value is invalid, the TCP peer address is used.
+.
+When KasmVNC is behind a layer 7 firewall or reverse proxy, the first trusted
+proxy must discard any client-supplied \fBX-Forwarded-For\fP value and create
+the header from the client IP address that it observes. KasmVNC must not be
+directly reachable around that trusted proxy. These requirements prevent a
+client from selecting the address used by the blacklist.
 .
 .TP
 .B \-BlacklistTimeout \fIseconds\fP
@@ -468,6 +627,69 @@ When \fBNoClipboard\fP parameter is set, allowing override of \fBSendCutText\fP
 and \fBAcceptCutText\fP has no effect.
 
 Default is \fBdesktop,AcceptPointerEvents,SendCutText,AcceptCutText,SendPrimary,SetPrimary\fP.
+.
+TP
+.B -Benchmark <video_file>
+Run the built-in benchmarking routines on the specified video file and exit.
+When this option is used, benchmarking results can be saved to a file specified by the \fB-BenchmarkResults\fP option; otherwise, the results are saved to \fBBenchmark.xml\fP by default.
+.
+.TP
+.B -BenchmarkResults <results_file.xml>
+Save the benchmarking results to the specified file.
+Use this option together with \fB-Benchmark\fP to output the report to a custom file.
+.
+.TP
+.B \-DetectScrolling
+Try to detect scrolled sections in a changed area.
+
+Detect vertical scrolling on the screen and then use copyRects instead of
+sending jpeg.  A copy rect tells the client to copy a section of the screen and
+paste it somewhere else. This significantly reduces bandwidth usage when someone
+is scrolling down a page.
+.
+.TP
+.B \-DetectHorizontal
+With \fB-DetectScrolling\fP enabled, try to detect horizontal scrolls too, not just vertical.
+.
+.TP
+.B \-ScrollDetectLimit
+At least this % of the screen must change for scroll detection to happen, default 25.
+
+.TP
+.B \-videoCodec \fIcodec\fP
+Specifies the video codec to use for video streaming mode. Valid options are:
+.B auto
+(automatic selection),
+.B h264
+(H.264/AVC software encoding),
+.B h264_vaapi
+(H.264/AVC with VA-API hardware acceleration),
+.B avc
+(H.264/AVC software encoding),
+.B avc_vaapi
+(H.264/AVC with VA-API hardware acceleration),
+.B h265
+(H.265/HEVC software encoding),
+.B h265_vaapi
+(H.265/HEVC with VA-API hardware acceleration),
+.B hevc
+(H.265/HEVC software encoding),
+.B hevc_vaapi
+(H.265/HEVC with VA-API hardware acceleration),
+.B av1
+(AV1 software encoding),
+.B av1_vaapi
+(AV1 with VA-API hardware acceleration).
+Default is auto.
+
+.TP
+.B \-VideoQualityCRFCQP \fIquality\fP
+Sets the video quality level for video streaming mode using CRF (Constant Rate Factor) or CQP (Constant Quantization Parameter) depending on the codec. Lower values generally produce higher quality output. The valid range and optimal values depend on the selected codec but should be within 0-63. The default value is 17.
+
+.TP
+.B \-GroupOfPicture \fIgop\fP
+Sets the Group of Pictures (GOP) size for video streaming mode. This parameter controls how often keyframes are inserted in the video stream. A smaller GOP size results in more frequent keyframes, which can improve quality and error recovery but may increase bandwidth usage. The value should be a positive integer.
+
 
 .SH USAGE WITH INETD
 By configuring the \fBinetd\fP(1) service appropriately, Xvnc can be launched
@@ -525,10 +747,13 @@ created automatically the next time he connects.
 http://kasmweb.com
 
 .SH AUTHOR
-Tristan Richardson, RealVNC Ltd. and others.
+Kasm Technologies Corp., Tristan Richardson, RealVNC Ltd., D. R. Commander and others.
 
 VNC was originally developed by the RealVNC team while at Olivetti
 Research Ltd / AT&T Laboratories Cambridge.  TightVNC additions were
 implemented by Constantin Kaplinsky. Many other people have since
-participated in development, testing and support. This manual is part
-of the KasmVNC software suite.
+participated in development, testing and support. KasmVNC has since
+forked and the project and has added many modern features and made
+the solution web native.
+
+This manual is part of the KasmVNC software suite.

@@ -4,8 +4,58 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <openssl/rand.h>
+#include <crypt.h>
+#include <fcntl.h>
+#include <libgen.h>
 
 #include "kasmpasswd.h"
+
+#define SALT_LEN 21
+
+void kasmpasswd_hash(const char *pass, char *hash) {
+	static const char valid[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+	unsigned char raw[SALT_LEN - 5];
+	char salt[SALT_LEN];
+
+	hash[0] = '\0';
+
+	if (!RAND_bytes(raw, sizeof(raw))) {
+		fprintf(stderr, "Error: OpenSSL failed to generate a secure random salt.\n");
+		exit(1);
+	}
+
+	salt[0] = '$';
+	salt[1] = '5';
+	salt[2] = '$';
+
+	for (size_t i = 0; i < sizeof(raw); i++)
+		salt[i + 3] = valid[raw[i] & 0x3f];
+
+	salt[SALT_LEN - 2] = '$';
+	salt[SALT_LEN - 1] = '\0';
+
+	struct crypt_data cdata;
+	cdata.initialized = 0;
+
+	const char *encrypted = crypt_r(pass, salt, &cdata);
+	if (!encrypted)
+		return;
+
+	strncpy(hash, encrypted, PASSWORD_LEN - 1);
+	hash[PASSWORD_LEN - 1] = '\0';
+}
+
+int kasmpasswd_verify(const char *pass, const char *hash) {
+	if (!pass || !hash)
+		return 0;
+
+	struct crypt_data cdata;
+	cdata.initialized = 0;
+
+	const char *result = crypt_r(pass, hash, &cdata);
+	return result && !strcmp(result, hash);
+}
 
 struct kasmpasswd_t *readkasmpasswd(const char path[]) {
 
@@ -60,6 +110,8 @@ struct kasmpasswd_t *readkasmpasswd(const char path[]) {
 		strcpy(set->entries[cur].user, buf);
 		strcpy(set->entries[cur].password, pw);
 
+		if (strchr(perms, 'r'))
+			set->entries[cur].read = 1;
 		if (strchr(perms, 'w'))
 			set->entries[cur].write = 1;
 		if (strchr(perms, 'o'))
@@ -75,43 +127,62 @@ struct kasmpasswd_t *readkasmpasswd(const char path[]) {
 	return set;
 }
 
-void writekasmpasswd(const char path[], const struct kasmpasswd_t *set) {
-	char tmpname[PATH_MAX];
+int write_kasm_passwd(const char path[], const struct kasmpasswd_t *set) {
+    int result = -1;
 
 	if (!set || !set->entries || !set->num)
-		return;
+		return result;
 
-	snprintf(tmpname, PATH_MAX, "%s.tmp", path);
-	tmpname[PATH_MAX - 1] = '\0';
+    char tmp_name[PATH_MAX];
+    snprintf(tmp_name, PATH_MAX, "%s", path);
+    const char *dir_name = dirname(tmp_name);
 
-	FILE *f = fopen(tmpname, "w");
-	if (!f) {
-		fprintf(stderr, "Failed to open temp file %s\n", tmpname);
-		return;
+    char dest[PATH_MAX];
+    snprintf(dest, PATH_MAX, "%s/kasmvnc_secret_XXXXXX", dir_name);
+    tmp_name[PATH_MAX - 1] = '\0';
+
+	const int fd = mkstemp(dest);
+	if (fd == -1) {
+		perror("mkstemp");
+		return result;
 	}
 
-	static const char * const perms[] = {
-		"",
-		"w",
-		"o",
-		"ow"
-	};
+	FILE *f = fdopen(fd, "w");
+	if (!f) {
+		perror("fdopen");
+	    close(fd);
+	    unlink(dest);
 
-	unsigned i;
-	for (i = 0; i < set->num; i++) {
+	    return result;
+	}
+
+	for (unsigned i = 0; i < set->num; i++) {
 		if (!set->entries[i].user[0])
 			continue;
 
-		fprintf(f, "%s:%s:%s\n",
+		fprintf(f, "%s:%s:%s%s%s\n",
 			set->entries[i].user,
 			set->entries[i].password,
-			perms[set->entries[i].owner * 2 + set->entries[i].write]);
+			set->entries[i].read ? "r" : "",
+			set->entries[i].write ? "w" : "",
+			set->entries[i].owner ? "o" : "");
 	}
 
-	fsync(fileno(f));
-	fclose(f);
+    fflush(f);
+    fsync(fd);
 
-	if (rename(tmpname, path))
+	if (rename(dest, path)) {
 		fprintf(stderr, "Failed writing the password file %s\n", path);
+	    unlink(dest);
+
+		goto cleanup;
+	}
+
 	chmod(path, S_IRUSR|S_IWUSR);
+	result = 0;
+
+cleanup:
+    fclose(f);
+
+	return result;
 }

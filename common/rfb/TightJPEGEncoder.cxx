@@ -25,6 +25,12 @@
 #include <rfb/TightJPEGEncoder.h>
 #include <rfb/TightConstants.h>
 
+#include <ctime>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+
+
 using namespace rfb;
 
 struct TightJPEGConfiguration {
@@ -70,11 +76,7 @@ TightJPEGEncoder::TightJPEGEncoder(SConnection* conn) :
 {
 }
 
-TightJPEGEncoder::~TightJPEGEncoder()
-{
-}
-
-bool TightJPEGEncoder::isSupported()
+bool TightJPEGEncoder::isSupported() const
 {
   if (!conn->cp.supportsEncoding(encodingTight))
     return false;
@@ -147,7 +149,7 @@ void TightJPEGEncoder::writeOnly(const std::vector<uint8_t> &out) const
 {
   rdr::OutStream* os;
 
-  os = conn->getOutStream();
+  os = conn->getRectOutStream();
 
   os->writeU8(tightJpeg << 4);
 
@@ -184,7 +186,7 @@ void TightJPEGEncoder::writeRect(const PixelBuffer* pb, const Palette& palette)
   jc.compress(buffer, stride, pb->getRect(),
               pb->getPF(), quality, subsampling);
 
-  os = conn->getOutStream();
+  os = conn->getRectOutStream();
 
   os->writeU8(tightJpeg << 4);
 

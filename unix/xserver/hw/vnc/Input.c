@@ -6,12 +6,12 @@
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or
  * (at your option) any later version.
- * 
+ *
  * This software is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU General Public License
  * along with this software; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307,
@@ -27,6 +27,7 @@
 #include "Input.h"
 #include "vncExtInit.h"
 #include "RFBGlue.h"
+#include "vncAtSpi.h"
 
 #include "inputstr.h"
 #if XORG >= 110
@@ -35,21 +36,107 @@
 #include "mi.h"
 #include "mipointer.h"
 #include "exevents.h"
+#include "dix.h"
 #include "scrnintstr.h"
 #include "xkbsrv.h"
 #include "xkbstr.h"
 #include "xserver-properties.h"
+#include "stdbool.h"
+#include <X11/extensions/XI2.h>
 extern _X_EXPORT DevPrivateKey CoreDevicePrivateKey;
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <rfb/touchTypes.h>
 
 extern const unsigned short code_map_qnum_to_xorgevdev[];
 extern const unsigned int code_map_qnum_to_xorgevdev_len;
 extern const unsigned short code_map_qnum_to_xorgkbd[];
 extern const unsigned int code_map_qnum_to_xorgkbd_len;
 
-#define BUTTONS 7
+#define BUTTONS 10
+
+/*
+ * XInput2 multitouch device. We expose a direct touchscreen whose two
+ * absolute valuator axes report into a fixed logical range; vncTouchEvent()
+ * scales the incoming desktop pixel coordinates into that range using the
+ * current desktop size, so the mapping stays correct across screen resizes.
+ */
+#define VNC_TOUCH_AXIS_MAX 0xffff
+
+#define VNC_TAP_SLOP 15
+#define VNC_TAP_MAX_MS 600
+
+static struct {
+	Bool active;
+	Bool cancelled;
+	unsigned int id;
+	int x, y;
+	CARD32 startTime;
+} vncTaps[VNC_MAX_TOUCHES];
+
+static int vncTapSlot(unsigned int id)
+{
+	for (int i = 0; i < VNC_MAX_TOUCHES; i++) {
+		if (vncTaps[i].active && vncTaps[i].id == id)
+			return i;
+	}
+	return -1;
+}
+
+#define VNC_TAP_NONE  0
+#define VNC_TAP_END   1
+
+static int vncTrackTap(int x, int y, int type, unsigned int id, int *tapX, int *tapY)
+{
+	int i, slot;
+
+	switch (type) {
+	case VNC_TOUCH_BEGIN: {
+		Bool others = FALSE;
+		slot = -1;
+		for (i = 0; i < VNC_MAX_TOUCHES; i++) {
+			if (vncTaps[i].active) {
+				/* multi-touch gesture: no finger is a tap */
+				vncTaps[i].cancelled = TRUE;
+				others = TRUE;
+			} else if (slot == -1) {
+				slot = i;
+			}
+		}
+		if (slot == -1)
+			return VNC_TAP_NONE;
+		vncTaps[slot].active = TRUE;
+		vncTaps[slot].cancelled = others;
+		vncTaps[slot].id = id;
+		vncTaps[slot].x = x;
+		vncTaps[slot].y = y;
+		vncTaps[slot].startTime = GetTimeInMillis();
+		return VNC_TAP_NONE;
+	}
+	case VNC_TOUCH_UPDATE:
+		slot = vncTapSlot(id);
+		if (slot == -1)
+			return VNC_TAP_NONE;
+		if (abs(x - vncTaps[slot].x) > VNC_TAP_SLOP ||
+		    abs(y - vncTaps[slot].y) > VNC_TAP_SLOP)
+			vncTaps[slot].cancelled = TRUE;
+		return VNC_TAP_NONE;
+	case VNC_TOUCH_END:
+		slot = vncTapSlot(id);
+		if (slot == -1)
+			return VNC_TAP_NONE;
+		vncTaps[slot].active = FALSE;
+		if (!vncTaps[slot].cancelled &&
+		    GetTimeInMillis() - vncTaps[slot].startTime <= VNC_TAP_MAX_MS) {
+			*tapX = vncTaps[slot].x;
+			*tapY = vncTaps[slot].y;
+			return VNC_TAP_END;
+		}
+		return VNC_TAP_NONE;
+	}
+	return VNC_TAP_NONE;
+}
 
 /* Event queue is shared between all devices. */
 #if XORG < 111
@@ -58,6 +145,7 @@ static EventList *eventq = NULL;
 
 DeviceIntPtr vncKeyboardDev;
 DeviceIntPtr vncPointerDev;
+DeviceIntPtr vncTouchDev;
 
 static int oldButtonMask;
 static int cursorPosX, cursorPosY;
@@ -66,8 +154,11 @@ static const unsigned short *codeMap;
 static unsigned int codeMapLen;
 
 static KeySym pressedKeys[256];
+static unsigned int needFree[256];
+static bool freeKeys;
 
 static int vncPointerProc(DeviceIntPtr pDevice, int onoff);
+static int vncTouchProc(DeviceIntPtr pDevice, int onoff);
 static void vncKeyboardBell(int percent, DeviceIntPtr device,
                             void * ctrl, int class);
 static int vncKeyboardProc(DeviceIntPtr pDevice, int onoff);
@@ -80,6 +171,7 @@ static void vncKeysymKeyboardEvent(KeySym keysym, int down);
 #define LOG_STATUS(...) vncLogStatus(LOG_NAME, __VA_ARGS__)
 #define LOG_INFO(...) vncLogInfo(LOG_NAME, __VA_ARGS__)
 #define LOG_DEBUG(...) vncLogDebug(LOG_NAME, __VA_ARGS__)
+#define LOG_DLP_VERBOSE(...) vncLogDLPVerbose(LOG_NAME, __VA_ARGS__)
 
 /*
  * Init input device.
@@ -91,7 +183,7 @@ static void vncKeysymKeyboardEvent(KeySym keysym, int down);
  * Instead we call it from XserverDesktop at an appropriate
  * time.
  */
-void vncInitInputDevice(void)
+void vncInitInputDevice(bool freeKeyMappings)
 {
 	int i, ret;
 
@@ -110,6 +202,8 @@ void vncInitInputDevice(void)
 	codeMap = code_map_qnum_to_xorgkbd;
 	codeMapLen = code_map_qnum_to_xorgkbd_len;
 #endif
+	freeKeys = freeKeyMappings;
+	memset(needFree, 0, sizeof(needFree));
 
 	for (i = 0;i < 256;i++)
 		pressedKeys[i] = NoSymbol;
@@ -129,6 +223,25 @@ void vncInitInputDevice(void)
 	if (!EnableDevice(vncPointerDev, TRUE) ||
 	    !EnableDevice(vncKeyboardDev, TRUE))
 		FatalError("Failed to activate KasmVNC devices\n");
+
+	vncTouchDev = AddInputDevice(serverClient, vncTouchProc, TRUE);
+	if (!vncTouchDev)
+		FatalError("Failed to initialize KasmVNC touch device\n");
+
+	vncTouchDev->name = strdup("KasmVNC touch");
+	vncTouchDev->public.processInputProc = ProcessOtherEvent;
+	vncTouchDev->public.realInputProc = ProcessOtherEvent;
+	vncTouchDev->deviceGrab.ActivateGrab = ActivatePointerGrab;
+	vncTouchDev->deviceGrab.DeactivateGrab = DeactivatePointerGrab;
+	vncTouchDev->coreEvents = TRUE;
+	vncTouchDev->spriteInfo->spriteOwner = FALSE;
+	vncTouchDev->type = SLAVE;
+
+	if (ActivateDevice(vncTouchDev, TRUE) != Success)
+		FatalError("Failed to activate KasmVNC touch device\n");
+
+	if (!EnableDevice(vncTouchDev, TRUE))
+		FatalError("Failed to enable KasmVNC touch device\n");
 
 #if XORG < 111
 	/* eventq is never free()-ed because it exists during server life. */
@@ -155,7 +268,8 @@ static void enqueueEvents(DeviceIntPtr dev, int n)
 }
 #endif /* XORG < 111 */
 
-void vncPointerButtonAction(int buttonMask)
+void vncPointerButtonAction(int buttonMask, const unsigned char skipclick,
+                            const unsigned char skiprelease)
 {
 	int i;
 #if XORG < 111
@@ -169,6 +283,14 @@ void vncPointerButtonAction(int buttonMask)
 		if ((buttonMask ^ oldButtonMask) & (1 << i)) {
 			int action = (buttonMask & (1<<i)) ?
 				     ButtonPress : ButtonRelease;
+
+			if (action == ButtonPress && skipclick) {
+				buttonMask &= ~(1<<i);
+				continue;
+			} else if (action == ButtonRelease && skiprelease) {
+				buttonMask |= (1<<i);
+				continue;
+			}
 #if XORG < 110
 			n = GetPointerEvents(eventq, vncPointerDev,
 			                     action, i + 1,
@@ -225,6 +347,112 @@ void vncPointerMove(int x, int y)
 	cursorPosY = y;
 }
 
+void vncPointerMoveRelative(int x, int y, int absx, int absy)
+{
+	int valuators[2];
+#if XORG < 111
+	int n;
+#endif
+#if XORG >= 110
+	ValuatorMask mask;
+#endif
+
+//	if (cursorPosX == absx && cursorPosY == absy)
+//		return;
+
+	valuators[0] = x;
+	valuators[1] = y;
+#if XORG < 110
+	n = GetPointerEvents(eventq, vncPointerDev, MotionNotify, 0,
+	                     POINTER_RELATIVE, 0, 2, valuators);
+	enqueueEvents(vncPointerDev, n);
+#elif XORG < 111
+	valuator_mask_set_range(&mask, 0, 2, valuators);
+	n = GetPointerEvents(eventq, vncPointerDev, MotionNotify, 0,
+	                     POINTER_RELATIVE, &mask);
+	enqueueEvents(vncPointerDev, n);
+#else
+	valuator_mask_set_range(&mask, 0, 2, valuators);
+	QueuePointerEvents(vncPointerDev, MotionNotify, 0,
+	                   POINTER_RELATIVE, &mask);
+#endif
+
+	cursorPosX = absx;
+	cursorPosY = absy;
+}
+
+void vncScroll(int x, int y) {
+	ValuatorMask mask;
+	valuator_mask_zero(&mask);
+	valuator_mask_set(&mask, 2, x);
+	valuator_mask_set(&mask, 3, y);
+	QueuePointerEvents(vncPointerDev, MotionNotify, 0, POINTER_RELATIVE, &mask);
+}
+
+void vncTouchEvent(int x, int y, int type, unsigned int id) {
+    ValuatorMask mask;
+    int xitype;
+
+    if (!vncTouchDev)
+        return;
+
+    switch (type) {
+        case VNC_TOUCH_BEGIN:
+            xitype = XI_TouchBegin;
+            break;
+        case VNC_TOUCH_UPDATE:
+            xitype = XI_TouchUpdate;
+            break;
+        case VNC_TOUCH_END:
+            xitype = XI_TouchEnd;
+            break;
+        default:
+            LOG_ERROR("Ignoring touch event with unknown type %d", type);
+            return;
+    }
+
+    const char* typeStr;
+
+    switch (type) {
+        case VNC_TOUCH_BEGIN:  typeStr = "begin";  break;
+        case VNC_TOUCH_UPDATE: typeStr = "update"; break;
+        case VNC_TOUCH_END:    typeStr = "end";    break;
+        default:
+            LOG_ERROR("Ignoring touch event with unknown type %d", type);
+            return;
+    }
+
+    LOG_DEBUG("vncTouchEvent: type=%s, id=%u, pixel=(%d,%d), screen=(%dx%d)",
+              typeStr, id, x, y, screenInfo.width, screenInfo.height);
+
+    int tapX = 0, tapY = 0;
+    int tap = vncTrackTap(x, y, type, id, &tapX, &tapY);
+
+    int deskW = screenInfo.width;
+    int deskH = screenInfo.height;
+    if (deskW < 1)
+        deskW = 1;
+    if (deskH < 1)
+        deskH = 1;
+
+    double valX = (double) x * (VNC_TOUCH_AXIS_MAX + 1) / deskW;
+    double valY = (double) y * (VNC_TOUCH_AXIS_MAX + 1) / deskH;
+
+    valuator_mask_zero(&mask);
+
+    if (xitype != XI_TouchEnd) {
+        valuator_mask_set_double(&mask, 0, valX);
+        valuator_mask_set_double(&mask, 1, valY);
+    }
+
+    QueueTouchEvents(vncTouchDev, xitype, id, 0, &mask);
+
+    mieqProcessInputEvents();
+
+    if (tap != VNC_TAP_NONE)
+        vncAtSpiRequestHitTest(tapX, tapY, id);
+}
+
 void vncGetPointerPos(int *x, int *y)
 {
 	if (vncPointerDev != NULL) {
@@ -252,7 +480,7 @@ static int vncPointerProc(DeviceIntPtr pDevice, int onoff)
 	 * is not a bug.
 	 */
 	Atom btn_labels[BUTTONS];
-	Atom axes_labels[2];
+	Atom axes_labels[4];
 
 	switch (onoff) {
 	case DEVICE_INIT:
@@ -269,11 +497,29 @@ static int vncPointerProc(DeviceIntPtr pDevice, int onoff)
 
 		axes_labels[0] = XIGetKnownProperty(AXIS_LABEL_PROP_REL_X);
 		axes_labels[1] = XIGetKnownProperty(AXIS_LABEL_PROP_REL_Y);
+		axes_labels[2] = XIGetKnownProperty(AXIS_LABEL_PROP_REL_HSCROLL);
+		axes_labels[3] = XIGetKnownProperty(AXIS_LABEL_PROP_REL_VSCROLL);
+
 
 		InitPointerDeviceStruct(pDev, map, BUTTONS, btn_labels,
 					(PtrCtrlProcPtr)NoopDDA,
 					GetMotionHistorySize(),
-					2, axes_labels);
+					4, axes_labels);
+
+		InitValuatorAxisStruct(pDevice, 2, axes_labels[2], NO_AXIS_LIMITS, NO_AXIS_LIMITS, 0, 0, 0, Relative);
+        InitValuatorAxisStruct(pDevice, 3, axes_labels[3], NO_AXIS_LIMITS, NO_AXIS_LIMITS, 0, 0, 0, Relative);
+
+		char* envScrollFactorH = getenv("SCROLL_FACTOR_H");
+		char* envScrollFactorV = getenv("SCROLL_FACTOR_V");
+
+		float scrollFactorH = envScrollFactorH ? atof(envScrollFactorH) : 50.0;
+		float scrollFactorV = envScrollFactorV ? atof(envScrollFactorV) : 50.0;
+
+		LOG_INFO("Mouse horizontal scroll factor: %f", scrollFactorH);
+		LOG_INFO("Mouse vertical scroll factor: %f", scrollFactorV);
+
+        SetScrollValuator(pDevice, 2, SCROLL_TYPE_HORIZONTAL, scrollFactorH, SCROLL_FLAG_NONE);
+        SetScrollValuator(pDevice, 3, SCROLL_TYPE_VERTICAL, scrollFactorV, SCROLL_FLAG_PREFERRED);
 		break;
 	case DEVICE_ON:
 		pDev->on = TRUE;
@@ -287,6 +533,67 @@ static int vncPointerProc(DeviceIntPtr pDevice, int onoff)
 	}
 
 	return Success;
+}
+
+static int vncTouchProc(DeviceIntPtr pDevice, int onoff) {
+    DevicePtr pDev = (DevicePtr) pDevice;
+    BYTE map[2];
+    Atom btn_labels[1];
+    Atom axes_labels[2];
+
+    switch (onoff) {
+        case DEVICE_INIT:
+            map[0] = 0;
+            map[1] = 1;
+            btn_labels[0] = XIGetKnownProperty(BTN_LABEL_PROP_BTN_LEFT);
+
+            axes_labels[0] = XIGetKnownProperty(AXIS_LABEL_PROP_ABS_MT_POSITION_X);
+            axes_labels[1] = XIGetKnownProperty(AXIS_LABEL_PROP_ABS_MT_POSITION_Y);
+
+            if (!InitButtonClassDeviceStruct(pDevice, 1, btn_labels, map))
+                return BadAlloc;
+
+            if (!InitValuatorClassDeviceStruct(pDevice, 2, axes_labels, GetMotionHistorySize(), Absolute))
+                return BadAlloc;
+
+            InitValuatorAxisStruct(pDevice,
+                0,
+                axes_labels[0],
+                0,
+                VNC_TOUCH_AXIS_MAX,
+                VNC_TOUCH_AXIS_MAX + 1,
+                0,
+                VNC_TOUCH_AXIS_MAX + 1,
+                Absolute);
+            InitValuatorAxisStruct(pDevice,
+                1,
+                axes_labels[1],
+                0,
+                VNC_TOUCH_AXIS_MAX,
+                VNC_TOUCH_AXIS_MAX + 1,
+                0,
+                VNC_TOUCH_AXIS_MAX + 1,
+                Absolute);
+
+            if (!InitPtrFeedbackClassDeviceStruct(pDevice, (PtrCtrlProcPtr) NoopDDA))
+                return BadAlloc;
+
+            if (!InitTouchClassDeviceStruct(pDevice, VNC_MAX_TOUCHES, XIDirectTouch, 2))
+                return BadAlloc;
+
+            break;
+        case DEVICE_ON:
+            pDev->on = TRUE;
+            break;
+        case DEVICE_OFF:
+            pDev->on = FALSE;
+            break;
+        case DEVICE_CLOSE:
+            vncTouchDev = NULL;
+            break;
+    }
+
+    return Success;
 }
 
 static void vncKeyboardBell(int percent, DeviceIntPtr device,
@@ -332,7 +639,7 @@ static inline void pressKey(DeviceIntPtr dev, int kc, Bool down, const char *msg
 #endif
 
 	if (msg != NULL)
-		LOG_DEBUG("%s %d %s", msg, kc, down ? "down" : "up");
+		LOG_DLP_VERBOSE("%s %d %s", msg, kc, down ? "down" : "up");
 
 	action = down ? KeyPress : KeyRelease;
 #if XORG < 111
@@ -465,6 +772,7 @@ static void vncKeysymKeyboardEvent(KeySym keysym, int down)
 				pressedKeys[i] = NoSymbol;
 				pressKey(vncKeyboardDev, i, FALSE, "keycode");
 				mieqProcessInputEvents();
+
 				return;
 			}
 		}
@@ -477,12 +785,12 @@ static void vncKeysymKeyboardEvent(KeySym keysym, int down)
 		return;
 	}
 
-	/* 
+	/*
 	 * Since we are checking the current state to determine if we need
 	 * to fake modifiers, we must make sure that everything put on the
 	 * input queue is processed before we start. Otherwise, shift may be
 	 * stuck down.
-	 */ 
+	 */
 	mieqProcessInputEvents();
 
 	state = vncGetKeyboardState();
@@ -509,7 +817,7 @@ static void vncKeysymKeyboardEvent(KeySym keysym, int down)
 
 	/* No matches. Will have to add a new entry... */
 	if (keycode == 0) {
-		keycode = vncAddKeysym(keysym, state);
+		keycode = vncAddKeysym(keysym, state, needFree, freeKeys);
 		if (keycode == 0) {
 			LOG_ERROR("Failure adding new keysym 0x%x", keysym);
 			return;

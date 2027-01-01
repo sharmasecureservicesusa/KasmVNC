@@ -17,86 +17,132 @@
  * USA.
  */
 
+#include <network/GetAPI.h>
 #include <network/TcpSocket.h>
 
 #include <rfb/ComparingUpdateTracker.h>
 #include <rfb/Encoder.h>
 #include <rfb/KeyRemapper.h>
 #include <rfb/LogWriter.h>
+#include <rfb/SMsgWriter.h>
 #include <rfb/Security.h>
 #include <rfb/ServerCore.h>
-#include <rfb/SMsgWriter.h>
-#include <rfb/VNCServerST.h>
 #include <rfb/VNCSConnectionST.h>
-#include <rfb/screenTypes.h>
+#include <rfb/VNCServerST.h>
 #include <rfb/fenceTypes.h>
 #include <rfb/ledStates.h>
+#include <rfb/touchTypes.h>
+#include <rfb/msgTypes.h>
+#include <rfb/screenTypes.h>
+#include <rfb/touchTypes.h>
 #define XK_LATIN1
 #define XK_MISCELLANY
 #define XK_XKB_KEYS
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <rfb/keysymdef.h>
-#include <ctype.h>
-#include <stdlib.h>
-#include <stdint.h>
 #include <wordexp.h>
 
+#include "encoders/EncoderProbe.h"
+#include "encoders/ScreenEncoderManager.h"
 #include "kasmpasswd.h"
+#include "msgTypes.h"
 
 using namespace rfb;
 
 static LogWriter vlog("VNCSConnST");
 
-static Cursor emptyCursor(0, 0, Point(0, 0), NULL);
+static Cursor emptyCursor(0, 0, Point(0, 0), nullptr);
 
-extern rfb::StringParameter basicauth;
+namespace {
+const rdr::U32 CLIENT_KEEPALIVE_KEYSYM = 1;
+const size_t MAX_OUT_BUFFER_SIZE = MAX_BINARY_CLIPBOARD_SIZE + 32 * 1024 * 1024;
+}
 
-VNCSConnectionST::VNCSConnectionST(VNCServerST* server_, network::Socket *s,
-                                   bool reverse)
-  : sock(s), reverseConnection(reverse),
+extern rfb::BoolParameter disablebasicauth;
+
+extern "C" char unixrelaynames[MAX_UNIX_RELAYS][MAX_UNIX_RELAY_NAME_LEN];
+
+VNCSConnectionST::VNCSConnectionST(
+    VNCServerST *server_, network::Socket *s, const video_encoders::EncoderProbe &encoder_probe, bool reverse) :
+    sock(s),
+    reverseConnection(reverse),
     inProcessMessages(false),
-    pendingSyncFence(false), syncFence(false), fenceFlags(0),
-    fenceDataLen(0), fenceData(NULL), congestionTimer(this),
-    losslessTimer(this), kbdLogTimer(this), server(server_), updates(false),
-    updateRenderedCursor(false), removeRenderedCursor(false),
-    continuousUpdates(false), encodeManager(this, &server_->encCache),
-    needsPermCheck(false), pointerEventTime(0),
+    pendingSyncFence(false),
+    syncFence(false),
+    fenceFlags(0),
+    fenceDataLen(0),
+    fenceData(nullptr),
+    congestionTimer(this),
+    losslessTimer(this),
+    kbdLogTimer(this),
+    binclipTimer(this),
+    server(server_),
+    updates(false),
+    updateRenderedCursor(false),
+    removeRenderedCursor(false),
+    continuousUpdates(false),
+    encodeManager(this, &VNCServerST::encCache, FFmpeg::get(), encoder_probe),
+    needsPermCheck(false),
+    pointerEventTime(0),
     clientHasCursor(false),
-    accessRights(AccessDefault), startTime(time(0))
-{
-  setStreams(&sock->inStream(), &sock->outStream());
-  peerEndpoint.buf = sock->getPeerEndpoint();
-  VNCServerST::connectionsLog.write(1,"accepted: %s", peerEndpoint.buf);
+    accessRights(AccessDefault),
+    startTime(time(nullptr)),
+    frameTracking(false),
+    complainedAboutNoViewRights(false),
+    clientUsername("username_unavailable"),
+    webrtc(*this) {
+    setStreams(&sock->inStream(), &sock->outStream());
+    sock->outStream().setMaxBufferSize(MAX_OUT_BUFFER_SIZE);
+    peerEndpoint.buf = sock->getPeerEndpoint();
+    VNCServerST::connectionsLog.write(1, "accepted: %s", peerEndpoint.buf);
 
-  memset(bstats_total, 0, sizeof(bstats_total));
-  gettimeofday(&connStart, NULL);
+    memset(bstats_total, 0, sizeof(bstats_total));
+    gettimeofday(&connStart, nullptr);
 
-  // Check their permissions, if applicable
-  kasmpasswdpath[0] = '\0';
-  wordexp_t wexp;
-  if (!wordexp(rfb::Server::kasmPasswordFile, &wexp, WRDE_NOCMD))
-    strncpy(kasmpasswdpath, wexp.we_wordv[0], 4096);
-  kasmpasswdpath[4095] = '\0';
-  wordfree(&wexp);
+    // Check their permissions, if applicable
+    kasmpasswdpath[0] = '\0';
+    wordexp_t wexp;
+    if (!wordexp(rfb::Server::kasmPasswordFile, &wexp, WRDE_NOCMD))
+        strncpy(kasmpasswdpath, wexp.we_wordv[0], 4096);
+    kasmpasswdpath[4095] = '\0';
+    wordfree(&wexp);
 
-  user[0] = '\0';
-  const char *at = strchr(peerEndpoint.buf, '@');
-  if (at && at - peerEndpoint.buf > 1 && at - peerEndpoint.buf < 32) {
-    memcpy(user, peerEndpoint.buf, at - peerEndpoint.buf);
-    user[at - peerEndpoint.buf] = '\0';
-  }
+    user[0] = '\0';
+    const char *at = strrchr(peerEndpoint.buf, '@');
 
-  bool write, owner;
-  if (!getPerms(write, owner) || !write)
-    accessRights = (accessRights & ~(AccessPtrEvents | AccessKeyEvents | AccessSetDesktopSize));
+    const auto offset = at - peerEndpoint.buf;
+    if (at && offset > 1 && static_cast<size_t>(offset) < USERNAME_LEN) {
+        memcpy(user, peerEndpoint.buf, offset);
+        user[offset] = '\0';
+    }
 
-  // Configure the socket
-  setSocketTimeouts();
-  lastEventTime = time(0);
-  gettimeofday(&lastRealUpdate, NULL);
-  gettimeofday(&lastClipboardOp, NULL);
-  gettimeofday(&lastKeyEvent, NULL);
+    bool read, write, owner;
+    if (!getPerms(read, write, owner)) {
+        accessRights &= ~(WRITER_PERMS | AccessView);
+    }
+    if (!write) {
+        accessRights &= ~WRITER_PERMS;
+    }
+    if (!read) {
+        accessRights &= ~AccessView;
+    }
 
-  server->clients.push_front(this);
+    // Configure the socket
+    setSocketTimeouts();
+    lastEventTime = time(nullptr);
+    gettimeofday(&lastRealUpdate, nullptr);
+    gettimeofday(&lastClipboardOp, nullptr);
+    gettimeofday(&lastKeyEvent, nullptr);
+
+    cp.available_encoders = encoder_probe.get_available_encoders();
+
+    server->clients.push_front(this);
+
+    if (server->apimessager)
+        server->apimessager->mainUpdateUserInfo(checkOwnerConn(), server->clients.size());
 }
 
 
@@ -106,6 +152,8 @@ VNCSConnectionST::~VNCSConnectionST()
   VNCServerST::connectionsLog.write(1,"closed: %s (%s)",
                                     peerEndpoint.buf,
                                     (closeReason.buf) ? closeReason.buf : "");
+
+  webrtc.shutdown();
 
   // Release any keys the client still had pressed
   while (!pressedKeys.empty()) {
@@ -120,13 +168,23 @@ VNCSConnectionST::~VNCSConnectionST()
     server->desktop->keyEvent(keysym, keycode, false);
   }
 
+  for (const uint32_t id: activeTouchIds)
+      server->desktop->touchEvent(pointerEventPos.x, pointerEventPos.y, touchEventEnd, id);
+
+  activeTouchIds.clear();
+
   if (server->pointerClient == this)
-    server->pointerClient = 0;
+    server->pointerClient = nullptr;
 
   // Remove this client from the server
   server->clients.remove(this);
 
   delete [] fenceData;
+
+  if (server->apimessager) {
+    server->apimessager->mainUpdateUserInfo(checkOwnerConn(), server->clients.size());
+    server->apimessager->mainClearBottleneckStats(peerEndpoint.buf);
+  }
 }
 
 
@@ -152,14 +210,39 @@ void VNCSConnectionST::close(const char* reason)
     vlog.debug("second close: %s (%s)", peerEndpoint.buf, reason);
 
   if (authenticated()) {
-      server->lastDisconnectTime = time(0);
+      server->lastDisconnectTime = time(nullptr);
+
+      // First update the client state to CLOSING to ensure it's not included in user lists
+      setState(RFBSTATE_CLOSING);
+
+      // Notify other clients about the user leaving
+      server->notifyUserAction(this, clientUsername, VNCServerST::Leave);
+      vlog.info("Notifying other clients that user '%s' left: %s",
+                clientUsername.c_str(), reason ? reason : "connection closed");
+
+      if (server->apimessager)
+      {
+        server->updateSessionUsersList();
+      }
   }
 
-  // Just shutdown the socket and mark our state as closing.  Eventually the
-  // calling code will call VNCServerST's removeSocket() method causing us to
-  // be deleted.
+  try {
+    if (sock->outStream().hasBufferedData()) {
+      sock->cork(false);
+      sock->outStream().flush();
+      if (sock->outStream().hasBufferedData())
+        vlog.error("Failed to flush remaining socket data on close");
+    }
+  } catch (rdr::Exception& e) {
+    vlog.error("Failed to flush remaining socket data on close: %s", e.str());
+  }
+
+  // Just shutdown the socket and mark our state as closing if not already done.
+  // Eventually the calling code will call VNCServerST's removeSocket() method
+  // causing us to be deleted.
   sock->shutdown();
-  setState(RFBSTATE_CLOSING);
+  if (state() != RFBSTATE_CLOSING)
+    setState(RFBSTATE_CLOSING);
 }
 
 
@@ -176,17 +259,22 @@ void VNCSConnectionST::processMessages()
     // multiple small responses.
     sock->cork(true);
 
-    while (getInStream()->checkNoWait(1)) {
-      if (pendingSyncFence) {
+    // processMsg() never blocks: it returns false once it needs more data
+    // than has arrived, and any partial message is resumed on the next read
+    // event. A slow client therefore cannot stall the server for others.
+    while (state() != RFBSTATE_CLOSING) {
+      if (pendingSyncFence)
         syncFence = true;
-        pendingSyncFence = false;
-      }
 
-      processMsg();
+      if (!processMsg()) {
+        syncFence = false;
+        break;
+      }
 
       if (syncFence) {
         writer()->writeFence(fenceFlags, fenceDataLen, fenceData);
         syncFence = false;
+        pendingSyncFence = false;
       }
     }
 
@@ -214,7 +302,7 @@ void VNCSConnectionST::flushSocket()
     sock->outStream().flush();
     // Flushing the socket might release an update that was previously
     // delayed because of congestion.
-    if (sock->outStream().bufferUsage() == 0)
+    if (!sock->outStream().hasBufferedData())
       writeFramebufferUpdate();
   } catch (rdr::Exception &e) {
     close(e.str());
@@ -302,15 +390,15 @@ void VNCSConnectionST::bellOrClose()
 char *percentEncode(const char *str, const unsigned len) {
   char *enc = (char *) calloc(len * 3 + 1, 1);
   char *out = enc;
-  unsigned i;
 
-  for (i = 0; i < len; i++) {
-    if (isalnum(str[i]) || str[i] == ' ' || str[i] == '.' || str[i] == ',' ||
-        str[i] == '?' || str[i] == '!' || str[i] == '"' || str[i] == '\'') {
+  for (unsigned i = 0; i < len; i++) {
+    unsigned char ch = str[i];
+    if (isalnum(ch) || ch == ' ' || ch == '.' || ch == ',' ||
+        ch == '?' || ch == '!' || ch == '"' || ch == '\'') {
       *out++ = str[i];
     } else {
       *out++ = '%';
-      sprintf(out, "%02X", str[i]);
+      sprintf(out, "%02X", ch);
       out += 2;
     }
   }
@@ -330,7 +418,7 @@ char *percentEncode4(const uint16_t *str, const unsigned len) {
       *out++ = str[i];
     } else {
       *out++ = '%';
-      sprintf(out, "%04hX", str[i]);
+      snprintf(out, 5, "%04hX", str[i]);
       out += 4;
     }
   }
@@ -339,17 +427,18 @@ char *percentEncode4(const uint16_t *str, const unsigned len) {
 }
 
 static void cliplog(const char *str, const int len, const int origlen,
-                    const char *dir, const char *client) {
+                    const char *dir, const char *client, const unsigned id) {
   if (Server::DLP_ClipLog[0] == 'o')
     return;
   if (Server::DLP_ClipLog[0] == 'i') {
-    vlog.info("DLP: client %s: %s %u (%u requested) clipboard bytes", client, dir, len, origlen);
+    vlog.info("DLP: client %s: %s %u (%u requested) clipboard bytes, id %u", client, dir,
+              len, origlen, id);
   } else {
     // URL-encode it
     char *enc = percentEncode(str, len);
 
-    vlog.info("DLP: client %s: %s %u (%u requested) clipboard bytes: '%s'",
-              client, dir, len, origlen, enc);
+    vlog.info("DLP: client %s: %s %u (%u requested) clipboard bytes, id %u: '%s'",
+              client, dir, len, origlen, id, enc);
     free(enc);
   }
 }
@@ -392,28 +481,105 @@ static void keylog(unsigned keysym, const char *client) {
     flushKeylog(client);
 }
 
-void VNCSConnectionST::serverCutTextOrClose(const char *str, int len)
+void VNCSConnectionST::announceClipboardOrClose(bool available)
 {
   try {
     if (!(accessRights & AccessCutText)) return;
     if (!rfb::Server::sendCutText) return;
-    if (msSince(&lastClipboardOp) < (unsigned) rfb::Server::DLP_ClipDelay) {
-      vlog.info("DLP: client %s: refused to send clipboard, too soon",
-                sock->getPeerAddress());
-      return;
-    }
-    const int origlen = len;
-    if (rfb::Server::DLP_ClipSendMax && len > rfb::Server::DLP_ClipSendMax)
-      len = rfb::Server::DLP_ClipSendMax;
-    cliplog(str, len, origlen, "sent", sock->getPeerAddress());
-    if (state() == RFBSTATE_NORMAL)
-      writer()->writeServerCutText(str, len);
-    gettimeofday(&lastClipboardOp, NULL);
+    if (state() != RFBSTATE_NORMAL) return;
+    announceClipboard(available);
   } catch(rdr::Exception& e) {
     close(e.str());
   }
 }
 
+void VNCSConnectionST::announceTextInputFocusOrClose(bool focused, bool tapped, uint32_t touchId, const Rect &caret, const Rect &field) {
+    if (state() != RFBSTATE_NORMAL)
+        return;
+
+    vlog.debug("announce text-input focus: state=%d supportsTouch=%d focused=%d",
+        static_cast<int>(state()),
+        static_cast<int>(cp.supportsTouchEvents),
+        static_cast<int>(focused));
+
+    if (!cp.supportsTouchEvents)
+        return;
+
+    try {
+        writer()->writeTextInputFocus(focused, tapped, touchId, caret, field);
+    } catch (rdr::Exception &e) {
+        close(e.str());
+    }
+}
+
+void VNCSConnectionST::announceTextInputFieldsOrClose(const std::vector<rfb::Rect>& fields) {
+    try {
+        if (state() != RFBSTATE_NORMAL)
+            return;
+
+        if (!cp.supportsTouchEvents)
+            return;
+        writer()->writeTextInputFields(fields);
+    } catch (rdr::Exception &e) {
+        close(e.str());
+    }
+}
+
+void VNCSConnectionST::clearBinaryClipboardData()
+{
+  clearBinaryClipboard();
+}
+
+void VNCSConnectionST::sendBinaryClipboardDataOrClose(const char* mime,
+                                                      const unsigned char *data,
+                                                      const unsigned len,
+                                                      const unsigned id)
+{
+  try {
+    if (!(accessRights & AccessCutText)) return;
+    if (!rfb::Server::sendCutText) return;
+    if (rfb::Server::DLP_ClipSendMax && len > (unsigned) rfb::Server::DLP_ClipSendMax) {
+      vlog.info("DLP: client %s: refused to send binary clipboard, too large",
+                sock->getPeerAddress());
+      return;
+    }
+
+    size_t clipTotal = len;
+    for (const auto &bin : binaryClipboard)
+      clipTotal += bin.data.size();
+    if (clipTotal > MAX_BINARY_CLIPBOARD_SIZE) {
+      vlog.info("client %s: refused to send binary clipboard, too large",
+                sock->getPeerAddress());
+      return;
+    }
+
+    cliplog((const char *) data, len, len, "sent", sock->getPeerAddress(),
+            id);
+    if (state() != RFBSTATE_NORMAL) return;
+
+    addBinaryClipboard(mime, data, len, id);
+    binclipTimer.start(100);
+  } catch(rdr::Exception& e) {
+    close(e.str());
+  }
+}
+
+void VNCSConnectionST::getBinaryClipboardData(const char* mime, const unsigned char **data,
+                                              unsigned *len)
+{
+  unsigned i;
+  for (i = 0; i < binaryClipboard.size(); i++) {
+    if (!strcmp(binaryClipboard[i].mime, mime)) {
+      *data = &binaryClipboard[i].data[0];
+      *len = binaryClipboard[i].data.size();
+      return;
+    }
+  }
+
+  vlog.error("Binary clipboard data for mime %s not found", mime);
+  *data = (const unsigned char *) "";
+  *len = 1;
+}
 
 void VNCSConnectionST::setDesktopNameOrClose(const char *name)
 {
@@ -454,7 +620,7 @@ int VNCSConnectionST::checkIdleTimeout()
   if (idleTimeout == 0) return 0;
   if (state() != RFBSTATE_NORMAL && idleTimeout < 15)
     idleTimeout = 15; // minimum of 15 seconds while authenticating
-  time_t now = time(0);
+  time_t now = time(nullptr);
   if (now < lastEventTime) {
     // Someone must have set the time backwards.  Set lastEventTime so that the
     // idleTimeout will count from now.
@@ -471,6 +637,13 @@ int VNCSConnectionST::checkIdleTimeout()
     return secsToMillis(idleTimeout);
   }
   if (timeLeft <= 0) {
+    if (cp.supportsDisconnectNotify) {
+      try {
+        writer()->writeDisconnectNotify(true, "Idle timeout");
+      } catch (rdr::Exception& e) {
+        vlog.debug("Failed to send disconnect notice: %s", e.str());
+      }
+    }
     close("Idle timeout");
     return 0;
   }
@@ -506,6 +679,15 @@ void VNCSConnectionST::renderedCursorChange()
   }
 }
 
+// cursorPositionChange() is called whenever the cursor has changed position by
+// the server.  If the client supports being informed about these changes then
+// it will arrange for the new cursor position to be sent to the client.
+
+void VNCSConnectionST::cursorPositionChange()
+{
+  setCursorPos();
+}
+
 // needRenderedCursor() returns true if this client needs the server-side
 // rendered cursor.  This may be because it does not support local cursor or
 // because the current cursor position has not been set by this client.
@@ -516,16 +698,27 @@ void VNCSConnectionST::renderedCursorChange()
 // second).  [ Ideally we should do finer-grained timing here and make the time
 // configurable, but I don't think it's that important. ]
 
+void VNCSConnectionST::add_changed_all()
+{
+  updates.add_changed(server->pb->getRect());
+}
+
+bool VNCSConnectionST::sendWatermark() const
+{
+  return pendingWatermark;
+}
+
 bool VNCSConnectionST::needRenderedCursor()
 {
   if (state() != RFBSTATE_NORMAL)
     return false;
 
   if (!cp.supportsLocalCursorWithAlpha &&
+      !cp.supportsVMWareCursor &&
       !cp.supportsLocalCursor && !cp.supportsLocalXCursor)
     return true;
   if (!server->cursorPos.equals(pointerEventPos) &&
-      (time(0) - pointerEventTime) > 0)
+      (time(nullptr) - pointerEventTime) > 0)
     return true;
 
   return false;
@@ -548,7 +741,9 @@ void VNCSConnectionST::approveConnectionOrClose(bool accept,
 
 void VNCSConnectionST::authSuccess()
 {
-  lastEventTime = time(0);
+  lastEventTime = time(nullptr);
+  connectionTime = time(nullptr); // Record when the user connected
+  vlog.info("User %s connected at %ld", clientUsername.c_str(), connectionTime);
 
   server->startDesktop();
 
@@ -567,11 +762,27 @@ void VNCSConnectionST::authSuccess()
 
   // - Mark the entire display as "dirty"
   updates.add_changed(server->pb->getRect());
-  startTime = time(0);
+  startTime = time(nullptr);
+
+  if (clientUsername.empty())
+  {
+    setUsername(get_default_name(sock->getPeerAddress()));
+  }
+    vlog.info("Authentication successful for user: %s", clientUsername.c_str());
 }
 
 void VNCSConnectionST::queryConnection(const char* userName)
 {
+  if (userName && strlen(userName) > 0) {
+    setUsername(userName);
+    vlog.info("Setting username for connection: %s", userName);
+  } else {
+    // Generate a default username based on connection info
+    setUsername(get_default_name(sock->getPeerAddress()));
+
+    vlog.info("Generated username: %s", clientUsername.c_str());
+  }
+
   // - Authentication succeeded - clear from blacklist
   CharArray name; name.buf = sock->getPeerAddress();
   server->blHosts->clearBlackmark(name.buf);
@@ -607,7 +818,7 @@ void VNCSConnectionST::queryConnection(const char* userName)
 
 void VNCSConnectionST::clientInit(bool shared)
 {
-  lastEventTime = time(0);
+  lastEventTime = time(nullptr);
   if (rfb::Server::alwaysShared || reverseConnection) shared = true;
   if (!(accessRights & AccessNonShared)) shared = true;
   if (rfb::Server::neverShared) shared = false;
@@ -626,6 +837,15 @@ void VNCSConnectionST::clientInit(bool shared)
     }
   }
   SConnection::clientInit(shared);
+  if (shared && authenticated()) {
+    server->notifyUserAction(this, clientUsername, VNCServerST::Join);
+    vlog.info("Notifying other clients that user '%s' joined the shared session",
+              clientUsername.c_str());
+  }
+
+  if (server->apimessager && authenticated()) {
+   server->updateSessionUsersList();
+  }
 }
 
 void VNCSConnectionST::setPixelFormat(const PixelFormat& pf)
@@ -637,22 +857,119 @@ void VNCSConnectionST::setPixelFormat(const PixelFormat& pf)
   setCursor();
 }
 
-void VNCSConnectionST::pointerEvent(const Point& pos, int buttonMask)
-{
-  pointerEventTime = lastEventTime = time(0);
-  server->lastUserInputTime = lastEventTime;
-  if (!(accessRights & AccessPtrEvents)) return;
-  if (!rfb::Server::acceptPointerEvents) return;
-  if (!server->pointerClient || server->pointerClient == this) {
-    pointerEventPos = pos;
-    if (buttonMask)
-      server->pointerClient = this;
-    else
-      server->pointerClient = 0;
-    server->desktop->pointerEvent(pointerEventPos, buttonMask);
-  }
+bool VNCSConnectionST::isPointerEventValid() {
+    pointerEventTime = lastEventTime = time(nullptr);
+    server->lastUserInputTime = lastEventTime;
+    if (!(accessRights & AccessPtrEvents)) {
+        // This particular event is lost, but it's a corner case - you removed write access
+        // from yourself, then added it back. The intended use is for multiple clients,
+        // where the leader removes and adds back access for others, not himself.
+        recheckPerms();
+        return false;
+    }
+    if (!Server::acceptPointerEvents)
+        return false;
+    if (server->pointerClient && server->pointerClient != this)
+        return false;
+
+    return true;
 }
 
+void VNCSConnectionST::updatePointerClient(int button_mask) {
+    pointerButtonMask = button_mask;
+
+    if (button_mask || !activeTouchIds.empty())
+        server->pointerClient = this;
+    else if (server->pointerClient == this)
+        server->pointerClient = nullptr;
+}
+
+void VNCSConnectionST::pointerEvent(const Point& pos, int buttonMask, const bool skipClick, const bool skipRelease, int scrollX, int scrollY)
+{
+    if (!isPointerEventValid())
+        return;
+
+    pointerEventPos = pos;
+
+    updatePointerClient(buttonMask);
+
+    bool skip_click, skip_release;
+    server->getDLPRegionSkipFlags(pos, skip_click, skip_release);
+
+    server->desktop->pointerEvent(pos, buttonMask, skip_click, skip_release, scrollX, scrollY);
+}
+
+void VNCSConnectionST::directMouseEvent(int dx, int dy, int buttonMask,
+                                         int scrollX, int scrollY)
+{
+    if (!isPointerEventValid())
+        return;
+
+  updatePointerClient(buttonMask);
+
+  pointerEventPos =
+    server->desktop->directMouseEventWithPosition(dx, dy, buttonMask,
+                                                  scrollX, scrollY);
+}
+
+void VNCSConnectionST::touchEvent(int x, int y, int type, uint32_t id) {
+    vlog.debug("touchEvent from client: type=%d id=%u at (%d,%d)", type, id, x, y);
+
+    if (!Server::allowTouchSupport)
+        return;
+
+    if (!isPointerEventValid())
+        return;
+
+    bool skip_click, skip_release;
+    server->getDLPRegionSkipFlags(Point(x, y), skip_click, skip_release);
+
+    switch (type) {
+        case touchEventBegin:
+            if (activeTouchIds.size() >= maxTouches) {
+                vlog.debug("Rejecting touch begin id %u: %zu contacts already active", id, activeTouchIds.size());
+                return;
+            }
+
+            if (skip_click || skip_release) {
+                vlog.debug("Rejecting touch begin at (%d,%d) due to DLP", x, y);
+                return;
+            }
+
+            if (!activeTouchIds.insert(id).second) {
+                vlog.debug("Rejecting duplicate touch begin id %u", id);
+                return;
+            }
+
+            break;
+        case touchEventUpdate:
+            if (!activeTouchIds.contains(id)) {
+                vlog.debug("Rejecting touch update for unknown id %u", id);
+                return;
+            }
+
+            if (skip_release) {
+                vlog.debug("Rejecting touch update for id %u due to DLP", id);
+                return;
+            }
+
+            break;
+        case touchEventEnd:
+            if (activeTouchIds.erase(id) == 0) {
+                vlog.debug("Rejecting touch end for unknown id %u", id);
+                return;
+            }
+
+            break;
+        default:
+            vlog.debug("Invalid touch event type %d", type);
+            return;
+    }
+
+    updatePointerClient(pointerButtonMask);
+
+    server->desktop->touchEvent(x, y, type, id);
+}
 
 class VNCSConnectionSTShiftPresser {
 public:
@@ -678,7 +995,11 @@ public:
 void VNCSConnectionST::keyEvent(rdr::U32 keysym, rdr::U32 keycode, bool down) {
   rdr::U32 lookup;
 
-  lastEventTime = time(0);
+  if (keycode == 0 && keysym == CLIENT_KEEPALIVE_KEYSYM) {
+    return;
+  }
+
+  lastEventTime = time(nullptr);
   server->lastUserInputTime = lastEventTime;
   if (!(accessRights & AccessKeyEvents)) return;
   if (!rfb::Server::acceptKeyEvents) return;
@@ -690,14 +1011,16 @@ void VNCSConnectionST::keyEvent(rdr::U32 keysym, rdr::U32 keycode, bool down) {
     return;
   }
 
-  gettimeofday(&lastKeyEvent, NULL);
+  gettimeofday(&lastKeyEvent, nullptr);
 
   if (down) {
     keylog(keysym, sock->getPeerAddress());
     kbdLogTimer.start(60 * 1000);
-    vlog.debug("Key pressed: 0x%x / 0x%x", keysym, keycode);
+    if (Server::DLP_ClipLog[0] == 'v')
+      vlog.debug("Key pressed: 0x%x / 0x%x", keysym, keycode);
   } else {
-    vlog.debug("Key released: 0x%x / 0x%x", keysym, keycode);
+    if (Server::DLP_ClipLog[0] == 'v')
+      vlog.debug("Key released: 0x%x / 0x%x", keysym, keycode);
   }
 
   // Remap the key if required
@@ -810,24 +1133,6 @@ void VNCSConnectionST::keyEvent(rdr::U32 keysym, rdr::U32 keycode, bool down) {
   server->desktop->keyEvent(keysym, keycode, down);
 }
 
-void VNCSConnectionST::clientCutText(const char* str, int len)
-{
-  if (!(accessRights & AccessCutText)) return;
-  if (!rfb::Server::acceptCutText) return;
-  if (msSince(&lastClipboardOp) < (unsigned) rfb::Server::DLP_ClipDelay) {
-    vlog.info("DLP: client %s: refused to receive clipboard, too soon",
-              sock->getPeerAddress());
-    return;
-  }
-  const int origlen = len;
-  if (rfb::Server::DLP_ClipAcceptMax && len > rfb::Server::DLP_ClipAcceptMax)
-    len = rfb::Server::DLP_ClipAcceptMax;
-  cliplog(str, len, origlen, "received", sock->getPeerAddress());
-
-  gettimeofday(&lastClipboardOp, NULL);
-  server->desktop->clientCutText(str, len);
-}
-
 void VNCSConnectionST::framebufferUpdateRequest(const Rect& r,bool incremental)
 {
   Rect safeRect;
@@ -847,13 +1152,18 @@ void VNCSConnectionST::framebufferUpdateRequest(const Rect& r,bool incremental)
 
   // Just update the requested region.
   // Framebuffer update will be sent a bit later, see processMessages().
-  Region reqRgn(r);
+  Region reqRgn(safeRect);
   if (!incremental || !continuousUpdates)
     requested.assign_union(reqRgn);
 
   if (!incremental) {
     // Non-incremental update - treat as if area requested has changed
     updates.add_changed(reqRgn);
+
+    // A full refresh repairs a watermark lost on the unreliable image channel
+    pendingWatermark = true;
+
+    pendingClientRefresh = true;
 
     // And send the screen layout to the client (which, unlike the
     // framebuffer dimensions, the client doesn't get during init)
@@ -871,8 +1181,10 @@ void VNCSConnectionST::setDesktopSize(int fb_width, int fb_height,
 {
   unsigned int result;
 
-  if (!(accessRights & AccessSetDesktopSize)) return;
-  if (!rfb::Server::acceptSetDesktopSize) return;
+  server->sendWatermark = true;
+
+  if (!(accessRights & AccessSetDesktopSize)) goto justnotify;
+  if (!rfb::Server::acceptSetDesktopSize) goto justnotify;
 
   // Don't bother the desktop with an invalid configuration
   if (!layout.validate(fb_width, fb_height)) {
@@ -895,6 +1207,14 @@ void VNCSConnectionST::setDesktopSize(int fb_width, int fb_height,
         throw Exception("Desktop configured a different screen layout than requested");
     server->notifyScreenLayoutChange(this);
   }
+
+  return;
+
+  justnotify:
+  writer()->writeExtendedDesktopSize(reasonClient, resultProhibited,
+                                     server->pb->getRect().width(),
+                                     server->pb->getRect().height(),
+                                     server->screenLayout);
 }
 
 void VNCSConnectionST::fence(rdr::U32 flags, unsigned len, const char data[])
@@ -908,7 +1228,7 @@ void VNCSConnectionST::fence(rdr::U32 flags, unsigned len, const char data[])
       fenceFlags = flags & (fenceFlagBlockBefore | fenceFlagBlockAfter | fenceFlagSyncNext);
       fenceDataLen = len;
       delete [] fenceData;
-      fenceData = NULL;
+      fenceData = nullptr;
       if (len > 0) {
         fenceData = new char[len];
         memcpy(fenceData, data, len);
@@ -961,6 +1281,38 @@ void VNCSConnectionST::enableContinuousUpdates(bool enable,
   }
 }
 
+void VNCSConnectionST::handleClipboardAnnounce(bool available)
+{
+  if (!(accessRights & AccessCutText)) return;
+  if (!rfb::Server::acceptCutText) return;
+  server->handleClipboardAnnounce(this, available);
+}
+
+bool VNCSConnectionST::canReceiveClipboard() const
+{
+  return (accessRights & AccessCutText) && rfb::Server::acceptCutText;
+}
+
+bool VNCSConnectionST::acceptsUnixRelay(const char *name) const
+{
+  return name[0] && isSubscribedToUnixRelay(name);
+}
+
+void VNCSConnectionST::handleClipboardAnnounceBinary(const unsigned num, const char mimes[][32])
+{
+  if (!(accessRights & AccessCutText)) return;
+  if (!rfb::Server::acceptCutText) return;
+  server->handleClipboardAnnounceBinary(this, num, mimes);
+
+  const unsigned tolog = server->clipboardId++;
+
+  if (Server::DLP_ClipLog[0] == 'o')
+    return;
+  vlog.info("DLP: client %s: %s %u clipboard mimes, id %u",
+            sock->getPeerAddress(), "received",
+            num, tolog);
+}
+
 // supportsLocalCursor() is called whenever the status of
 // cp.supportsLocalCursor has changed.  If the client does now support local
 // cursor, we make sure that the old server-side rendered cursor is cleaned up
@@ -995,6 +1347,18 @@ void VNCSConnectionST::supportsLEDState()
   writer()->writeLEDState();
 }
 
+void VNCSConnectionST::supportsDirectMouse()
+{
+  if (rfb::Server::forceGameMode)
+    writer()->writeForceGameMode();
+}
+
+void VNCSConnectionST::supportsTouchEvents() {
+    vlog.debug("client advertised touch support; AllowTouchSupport=%d", static_cast<int>(Server::allowTouchSupport));
+
+    if (Server::allowTouchSupport)
+        writer()->writeTouchEventsSupported();
+}
 
 bool VNCSConnectionST::handleTimeout(Timer* t)
 {
@@ -1004,6 +1368,8 @@ bool VNCSConnectionST::handleTimeout(Timer* t)
       writeFramebufferUpdate();
     else if (t == &kbdLogTimer)
       flushKeylog(sock->getPeerAddress());
+    else if (t == &binclipTimer)
+      writeBinaryClipboard();
   } catch (rdr::Exception& e) {
     close(e.str());
   }
@@ -1025,22 +1391,28 @@ bool VNCSConnectionST::isShiftPressed()
   return false;
 }
 
-bool VNCSConnectionST::getPerms(bool &write, bool &owner) const
+bool VNCSConnectionST::getPerms(bool &read, bool &write, bool &owner) const
 {
   bool found = false;
-  const char *colon = strchr(basicauth, ':');
-  if (!colon || colon[1]) {
-    // We're running without basicauth, or with both user:pass on the command line
+  if (disablebasicauth) {
+    // We're running without basicauth
+    read = true;
     write = true;
     return true;
   }
-  if (colon && !colon[1] && user[0]) {
+  if (user[0]) {
     struct kasmpasswd_t *set = readkasmpasswd(kasmpasswdpath);
     unsigned i;
     for (i = 0; i < set->num; i++) {
       if (!strcmp(set->entries[i].user, user)) {
+        read = set->entries[i].read;
         write = set->entries[i].write;
         owner = set->entries[i].owner;
+
+        // Writer can always read
+        if (write)
+          read = true;
+
         found = true;
         break;
       }
@@ -1062,14 +1434,15 @@ void VNCSConnectionST::writeRTTPing()
 
   congestion.updatePosition(sock->outStream().length());
 
+    if (!congestion.sentPing())
+        return;
+
   // We need to make sure any old update are already processed by the
   // time we get the response back. This allows us to reliably throttle
   // back on client overload, as well as network overload.
   type = 1;
   writer()->writeFence(fenceFlagRequest | fenceFlagBlockBefore,
                        sizeof(type), &type);
-
-  congestion.sentPing();
 }
 
 bool VNCSConnectionST::isCongested()
@@ -1081,11 +1454,18 @@ bool VNCSConnectionST::isCongested()
   // Stuff still waiting in the send buffer?
   sock->outStream().flush();
   congestion.debugTrace("congestion-trace.csv", sock->getFd());
-  if (sock->outStream().bufferUsage() > 0)
+  if (sock->outStream().hasBufferedData())
     return true;
 
-  if (!cp.supportsFence)
-    return false;
+  if (cp.supportsImageChannel) {
+      if (!getImageStream()->congested())
+          return false;
+      congestionTimer.start(1000 / rfb::Server::frameRate);
+      return true;
+  }
+
+  if (!cp.supportsFence || webrtc.allScreensRoutedOverRtp())
+      return false;
 
   congestion.updatePosition(sock->outStream().length());
   if (!congestion.isCongested())
@@ -1097,7 +1477,7 @@ bool VNCSConnectionST::isCongested()
 
   if (eta > 1000 / rfb::Server::frameRate) {
     struct timeval now;
-    gettimeofday(&now, NULL);
+    gettimeofday(&now, nullptr);
 
     bstats[BS_NET_SLOW].push_back(now);
     bstats_total[BS_NET_SLOW]++;
@@ -1106,10 +1486,12 @@ bool VNCSConnectionST::isCongested()
   return true;
 }
 
-
 void VNCSConnectionST::writeFramebufferUpdate()
 {
+    webrtc.tickBeforeUpdate();
+
   congestion.updatePosition(sock->outStream().length());
+  encodeManager.clearEncodingTime();
 
   // We're in the middle of processing a command that's supposed to be
   // synchronised. Allowing an update to slip out right now might violate
@@ -1133,20 +1515,16 @@ void VNCSConnectionST::writeFramebufferUpdate()
   if (isCongested())
     return;
 
-  // Check for permission changes?
-  if (needsPermCheck) {
-    needsPermCheck = false;
+  if (!applyPendingPermCheck())
+    return;
 
-    bool write, owner, ret;
-    ret = getPerms(write, owner);
-    if (!ret) {
-      close("User was deleted");
-      return;
-    } else if (!write) {
-      accessRights = (accessRights & ~(AccessPtrEvents | AccessKeyEvents | AccessSetDesktopSize));
-    } else {
-      accessRights |= AccessPtrEvents | AccessKeyEvents | AccessSetDesktopSize;
+  if (!(accessRights & AccessView)) {
+    if (!complainedAboutNoViewRights) {
+      complainedAboutNoViewRights = true;
+      vlog.error("User %s has no read permissions. If this is not intended, grant them permissions with kasmvncpasswd or via the API",
+                 user);
     }
+    return;
   }
 
   // Updates often consists of many small writes, and in continuous
@@ -1155,6 +1533,9 @@ void VNCSConnectionST::writeFramebufferUpdate()
   // window.
   sock->cork(true);
 
+  if (frameTracking)
+    writer()->writeRequestFrameStats();
+
   // First take care of any updates that cannot contain framebuffer data
   // changes.
   writeNoDataUpdate();
@@ -1162,12 +1543,17 @@ void VNCSConnectionST::writeFramebufferUpdate()
   // Then real data (if possible)
   writeDataUpdate();
 
+    if (pendingLatencyMeasurementId != 0) {
+        writer()->writeLatencyMeasurementResponse(pendingLatencyMeasurementId);
+        pendingLatencyMeasurementId = 0;
+    }
+
   sock->cork(false);
 
   congestion.updatePosition(sock->outStream().length());
 
   struct timeval now;
-  gettimeofday(&now, NULL);
+  gettimeofday(&now, nullptr);
   bstats[BS_FRAME].push_back(now);
   bstats_total[BS_FRAME]++;
 }
@@ -1277,7 +1663,7 @@ void VNCSConnectionST::writeDataUpdate()
 
   // Does the client need a server-side rendered cursor?
 
-  cursor = NULL;
+  cursor = nullptr;
   if (needRenderedCursor()) {
     Rect renderedCursorRect;
 
@@ -1300,6 +1686,8 @@ void VNCSConnectionST::writeDataUpdate()
   if (!pending.is_empty())
     ui.copypassed.clear();
 
+  webrtc.addImageFullFrameIfDue(ui.changed);
+
   // Return if there is nothing to send the client.
   const unsigned losslessThreshold = 80 + 2 * 1000 / Server::frameRate;
 
@@ -1308,7 +1696,7 @@ void VNCSConnectionST::writeDataUpdate()
       msSince(&lastRealUpdate) < losslessThreshold))
     return;
 
-  writeRTTPing();
+  // writeRTTPing();
 
   // FIXME: If continuous updates aren't used then the client might
   //        be slower than frameRate in its requests and we could
@@ -1319,10 +1707,15 @@ void VNCSConnectionST::writeDataUpdate()
                   server->msToNextUpdate() / 1000;
 
   if (!ui.is_empty()) {
-    encodeManager.writeUpdate(ui, server->getPixelBuffer(), cursor, maxUpdateSize);
+    encodeManager.writeUpdate(ui, server->screenLayout, server->getPixelBuffer(), cursor, pendingClientRefresh, maxUpdateSize);
+    if (pendingClientRefresh)
+        pendingClientRefresh = false;
+
     copypassed.clear();
-    gettimeofday(&lastRealUpdate, NULL);
+    gettimeofday(&lastRealUpdate, nullptr);
     losslessTimer.start(losslessThreshold);
+
+    webrtc.onFramebufferUpdated(ui.changed, ui.copied);
 
     const unsigned ms = encodeManager.getEncodingTime();
     const unsigned limit = 1000 / rfb::Server::frameRate;
@@ -1344,20 +1737,34 @@ void VNCSConnectionST::writeDataUpdate()
         bstats[BS_CPU_CLOSE].push_back(lastRealUpdate);
         bstats_total[BS_CPU_CLOSE]++;
     }
+
+    writeRTTPing();
   } else {
-    encodeManager.writeLosslessRefresh(req, server->getPixelBuffer(),
+    encodeManager.writeLosslessRefresh(req, server->screenLayout, server->getPixelBuffer(),
                                        cursor, maxUpdateSize);
   }
-
-  writeRTTPing();
 
   // The request might be for just part of the screen, so we cannot
   // just clear the entire update tracker.
   updates.subtract(req);
 
   requested.clear();
+
+  webrtc.noteImageFrameSent();
 }
 
+void VNCSConnectionST::writeBinaryClipboard()
+{
+  if (msSince(&lastClipboardOp) < (unsigned) rfb::Server::DLP_ClipDelay) {
+    vlog.info("DLP: client %s: refused to send binary clipboard, too soon",
+              sock->getPeerAddress());
+    return;
+  }
+
+  writer()->writeBinaryClipboard(binaryClipboard);
+
+  gettimeofday(&lastClipboardOp, nullptr);
+}
 
 void VNCSConnectionST::screenLayoutChange(rdr::U16 reason)
 {
@@ -1371,6 +1778,8 @@ void VNCSConnectionST::screenLayoutChange(rdr::U16 reason)
 
   writer()->writeExtendedDesktopSize(reason, 0, cp.width, cp.height,
                                      cp.screenLayout);
+
+  webrtc.reconcileScreens();
 }
 
 static const unsigned recentSecs = 10;
@@ -1385,12 +1794,12 @@ static void pruneStatList(std::list<struct timeval> &list, const struct timeval 
   }
 }
 
-void VNCSConnectionST::sendStats() {
+void VNCSConnectionST::sendStats(const bool toClient) {
   char buf[1024];
   struct timeval now;
 
   // Prune too old stats from the recent lists
-  gettimeofday(&now, NULL);
+  gettimeofday(&now, nullptr);
 
   pruneStatList(bstats[BS_CPU_CLOSE], now);
   pruneStatList(bstats[BS_CPU_SLOW], now);
@@ -1424,8 +1833,59 @@ void VNCSConnectionST::sendStats() {
 
   #undef ten
 
-  vlog.info("Sending client stats:\n%s\n", buf);
-  writer()->writeStats(buf, strlen(buf));
+  if (toClient) {
+    vlog.info("Sending client stats:\n%s\n", buf);
+    writer()->writeStats(msgTypeStats, buf, strlen(buf));
+  } else if (server->apimessager) {
+    server->apimessager->mainUpdateBottleneckStats(peerEndpoint.buf, buf);
+  }
+}
+
+void VNCSConnectionST::sendNetworkStats() {
+  fmt::memory_buffer buf;
+
+  fmt::format_to(std::back_inserter(buf), "[{}, {}, {}]", congestion.getJitter(), congestion.getPingTime(), congestion.getBandwidth());
+  std::string value(buf.data(), buf.size());
+  vlog.info("Sending diagnostic network stats:\n%s\n", value.c_str());
+  writer()->writeStats(msgTypeNetworkStats, value.c_str(), value.size());
+}
+
+void VNCSConnectionST::sendSystemStats() {
+    if (server->apimessager) {
+        const char *ptr;
+        uint32_t len;
+        server->apimessager->netGetSystemStats(&ptr, &len);
+        vlog.info("Sending system stats");
+        writer()->writeStats(msgTypeSystemStats, ptr, len);
+    }
+}
+
+void VNCSConnectionST::handleFrameStats(rdr::U32 all, rdr::U32 render)
+{
+  if (server->apimessager) {
+    const char *at = strrchr(peerEndpoint.buf, '@');
+    if (!at)
+      at = peerEndpoint.buf;
+    else
+      at++;
+
+    server->apimessager->mainUpdateClientFrameStats(at, render, all,
+                                                    congestion.getPingTime());
+  }
+
+  frameTracking = false;
+}
+
+void VNCSConnectionST::handleLatencyMeasurementRequest(uint32_t measurementId) {
+    if (!Server::enableLatencyMeasurement)
+        return;
+
+    pendingLatencyMeasurementId = measurementId;
+}
+
+void VNCSConnectionST::keepAlive()
+{
+  // Keepalive traffic should not influence idle disconnect timers.
 }
 
 // setCursor() is called whenever the cursor has changed shape or pixel format.
@@ -1446,13 +1906,30 @@ void VNCSConnectionST::setCursor()
     clientHasCursor = true;
   }
 
-  if (!writer()->writeSetCursorWithAlpha()) {
-    if (!writer()->writeSetCursor()) {
-      if (!writer()->writeSetXCursor()) {
-        // No client support
-        return;
+  if (!writer()->writeSetVMwareCursor()) {
+    if (!writer()->writeSetCursorWithAlpha()) {
+      if (!writer()->writeSetCursor()) {
+        if (!writer()->writeSetXCursor()) {
+          // No client support
+          return;
+        }
       }
     }
+  }
+}
+
+// setCursorPos() is called whenever the cursor has changed position by the
+// server.  If the client supports being informed about these changes then it
+// will arrange for the new cursor position to be sent to the client.
+
+void VNCSConnectionST::setCursorPos()
+{
+  if (state() != RFBSTATE_NORMAL)
+    return;
+
+  if (cp.supportsCursorPosition) {
+    cp.setCursorPos(server->cursorPos);
+    writer()->writeCursorPos();
   }
 }
 
@@ -1485,7 +1962,7 @@ void VNCSConnectionST::setSocketTimeouts()
   soonestTimeout(&timeoutms, secsToMillis(rfb::Server::idleTimeout));
   if (timeoutms == 0)
     timeoutms = -1;
-  sock->inStream().setTimeout(timeoutms);
+  // Input is always non-blocking; only output still has a timeout
   sock->outStream().setTimeout(timeoutms);
 }
 
@@ -1507,6 +1984,7 @@ void VNCSConnectionST::setStatus(int status)
     break;
   case 2:
     accessRights = accessRights & ~(AccessPtrEvents | AccessKeyEvents | AccessView);
+    webrtc.revokeAccess();
     break;
   }
   framebufferUpdateRequest(server->pb->getRect(), false);
@@ -1522,3 +2000,135 @@ int VNCSConnectionST::getStatus()
   return 4;
 }
 
+bool VNCSConnectionST::checkOwnerConn() const
+{
+  std::list<VNCSConnectionST*>::const_iterator it;
+
+  for (it = server->clients.begin(); it != server->clients.end(); it++) {
+    bool read, write, owner;
+    if ((*it)->getPerms(read, write, owner) && owner)
+      return true;
+  }
+
+  return false;
+}
+
+ConnParams &VNCSConnectionST::connParams() { return cp; }
+SMsgWriter *VNCSConnectionST::msgWriter() { return writer(); }
+SConnection::stateEnum VNCSConnectionST::connState() { return state(); }
+const char *VNCSConnectionST::peerAddress() { return sock->getPeerAddress(); }
+void VNCSConnectionST::disconnect(const char *reason) { close(reason); }
+const ScreenSet &VNCSConnectionST::layout() { return server->screenLayout; }
+Rect VNCSConnectionST::fullFrameRect() { return server->pb->getRect(); }
+void VNCSConnectionST::markChanged(const Region &region) { updates.add_changed(region); }
+void VNCSConnectionST::sendFramebufferUpdate() { writeFramebufferUpdate(); }
+void VNCSConnectionST::forceScreenKeyframe(uint8_t screenId) { encodeManager.forceVideoScreenKeyframe(screenId); }
+void VNCSConnectionST::setScreenMaxBitrate(uint8_t screenId, int bps) {
+    encodeManager.setVideoScreenMaxBitrate(screenId, bps);
+}
+void VNCSConnectionST::resetEncoderZlib() { encodeManager.resetZlib(); }
+network::ImageChannelStream *VNCSConnectionST::imageStream() { return getImageStream(); }
+void VNCSConnectionST::attachWrtcTransport(uint8_t screenId, network::WebRTCMediaTransport *t) {
+    setWrtcTransport(screenId, t);
+}
+
+bool VNCSConnectionST::applyPendingPermCheck()
+{
+  if (!needsPermCheck)
+    return true;
+  needsPermCheck = false;
+
+  bool read, write, owner;
+  if (!getPerms(read, write, owner)) {
+    close("User was deleted");
+    return false;
+  }
+
+  if (!write) {
+    accessRights &= ~WRITER_PERMS;
+  } else {
+    accessRights |= WRITER_PERMS;
+  }
+
+  if (!read) {
+    accessRights &= ~AccessView;
+    // WebRTC transports carry the screen and the ICE list carries TURN credentials; both need view rights.
+    webrtc.revokeAccess();
+  } else {
+    accessRights |= AccessView;
+  }
+  return true;
+}
+
+void VNCSConnectionST::webrtcSignal(rdr::U8 kind, rdr::U8 screenId, const char *payload, size_t len) {
+    if (!applyPendingPermCheck())
+        return;
+    if (!(accessRights & AccessView)) {
+        vlog.debug("Dropping WebRTC signal kind=%u from %s: no view rights", kind, sock->getPeerAddress());
+        return;
+    }
+    webrtc.handleSignal(kind, screenId, payload, len);
+}
+
+void VNCSConnectionST::subscribeUnixRelay(const char *name)
+{
+  bool read, write, owner;
+  if (!getPerms(read, write, owner) || !write) {
+    // Need write permissions to subscribe
+    writer()->writeSubscribeUnixRelay(false, "No permissions");
+    vlog.info("Client tried to subscribe to unix channel %s without permissions", name);
+    return;
+  }
+
+  unsigned i;
+  bool found = false;
+  for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+    if (!strcmp(name, unixrelaynames[i])) {
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) {
+    writer()->writeSubscribeUnixRelay(false, "No such unix channel");
+    vlog.info("Client tried to subscribe to nonexistent unix channel %s", name);
+    return;
+  }
+
+  if (isSubscribedToUnixRelay(name)) {
+      writer()->writeSubscribeUnixRelay(true, "Ok");
+      return;
+  }
+
+  bool stored = false;
+  for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+    if (!unixRelaySubscriptions[i][0]) {
+      strcpy(unixRelaySubscriptions[i], name);
+      stored = true;
+      break;
+    }
+  }
+  if (!stored) {
+      writer()->writeSubscribeUnixRelay(false, "Subscription table full");
+      vlog.info("Client tried to subscribe to %s but subscription table is full", name);
+      return;
+  }
+
+  writer()->writeSubscribeUnixRelay(true, "Ok");
+}
+
+void VNCSConnectionST::unixRelay(const char *name, const rdr::U8 *buf, const unsigned len)
+{
+  if (acceptsUnixRelay(name))
+      server->desktop->receivedUnixRelayData(name, buf, len);
+}
+
+void VNCSConnectionST::videoEncodersRequest(const std::vector<int32_t> &encoders) {
+    writer()->writeVideoEncoders(encoders);
+}
+
+void VNCSConnectionST::sendUnixRelayData(const char name[], const unsigned char *buf,
+                                         const unsigned len)
+{
+  writer()->writeUnixRelay(name, buf, len);
+}

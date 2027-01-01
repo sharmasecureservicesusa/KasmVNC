@@ -24,10 +24,18 @@
 #ifndef __RFB_SCONNECTION_H__
 #define __RFB_SCONNECTION_H__
 
+#include <rfb/webrtc/ImageChannelStream.h>
 #include <rdr/InStream.h>
 #include <rdr/OutStream.h>
 #include <rfb/SMsgHandler.h>
 #include <rfb/SecurityServer.h>
+#include <rfb/webrtc/webrtcTypes.h>
+#include <cstdint>
+#include <vector>
+
+namespace network {
+    class WebRTCMediaTransport;
+}
 
 namespace rfb {
 
@@ -57,8 +65,11 @@ namespace rfb {
     void initialiseProtocol();
 
     // processMsg() should be called whenever there is data to read on the
-    // InStream.  You must have called initialiseProtocol() first.
-    void processMsg();
+    // InStream.  You must have called initialiseProtocol() first. It never
+    // blocks: it processes at most one message and returns true if it did,
+    // or false if more data is needed first. Call it repeatedly until it
+    // returns false.
+    bool processMsg();
 
     // approveConnection() is called to either accept or reject the connection.
     // If accept is false, the reason string gives the reason for the
@@ -66,12 +77,16 @@ namespace rfb {
     // later, after queryConnection() has returned.  It can only be called when
     // in state RFBSTATE_QUERYING.  On rejection, an AuthFailureException is
     // thrown, so this must be handled appropriately by the caller.
-    void approveConnection(bool accept, const char* reason=0);
+    void approveConnection(bool accept, const char* reason=nullptr);
 
 
     // Overridden from SMsgHandler
 
     virtual void setEncodings(int nEncodings, const rdr::S32* encodings);
+
+    virtual void clearBinaryClipboard();
+    virtual void addBinaryClipboard(const char mime[], const rdr::U8 *data,
+                                    const rdr::U32 len, const rdr::U32 id);
 
     virtual void supportsQEMUKeyEvent();
 
@@ -118,6 +133,11 @@ namespace rfb {
     virtual void enableContinuousUpdates(bool enable,
                                          int x, int y, int w, int h);
 
+    // handleClipboardAnnounce() is called to indicate a change in the
+    // clipboard on the client. Call requestClipboard() to access the
+    // actual data.
+    virtual void handleClipboardAnnounce(bool available);
+
     virtual void add_changed_all() {}
 
     // setAccessRights() allows a security package to limit the access rights
@@ -134,13 +154,17 @@ namespace rfb {
     static const AccessRights AccessDefault;        // The default rights, INCLUDING FUTURE ONES
     static const AccessRights AccessNoQuery;        // Connect without local user accepting
     static const AccessRights AccessFull;           // All of the available AND FUTURE rights
-    virtual void setAccessRights(AccessRights ar) = 0;
 
     // Other methods
 
+    // announceClipboard() informs the client of changes to the
+    // clipboard on the server. The client may later request the
+    // clipboard data via handleClipboardRequest().
+    virtual void announceClipboard(bool available);
+
     // authenticated() returns true if the client has authenticated
     // successfully.
-    bool authenticated() { return (state_ == RFBSTATE_INITIALISATION ||
+    bool authenticated() const { return (state_ == RFBSTATE_INITIALISATION ||
                                    state_ == RFBSTATE_NORMAL); }
 
     // throwConnFailedException() prints a message to the log, sends a conn
@@ -159,7 +183,48 @@ namespace rfb {
     SMsgWriter* writer() { return writer_; }
 
     rdr::InStream* getInStream() { return is; }
-    rdr::OutStream* getOutStream() { return os; }
+    rdr::OutStream *getOutStream() {
+        return os;
+    }
+
+    rdr::OutStream *getRectOutStream() {
+        return cp.supportsImageChannel ? static_cast<rdr::OutStream *>(imageStream) : os;
+    }
+    network::ImageChannelStream *getImageStream() {
+        return imageStream;
+    }
+
+    network::WebRTCMediaTransport *wrtcTransport(uint8_t screenId) {
+        return screenId < MAX_WEBRTC_SCREENS ? wrtcScreens[screenId] : nullptr;
+    }
+    void setWrtcTransport(uint8_t screenId, network::WebRTCMediaTransport *t) {
+        if (screenId < MAX_WEBRTC_SCREENS)
+            wrtcScreens[screenId] = t;
+    }
+    bool anyWrtcTransport() const {
+        for (const auto wrtcScreen : wrtcScreens)
+            if (wrtcScreen)
+                return true;
+
+        return false;
+    }
+    void markWrtcCodecMismatch(uint8_t screenId) {
+        if (screenId < MAX_WEBRTC_SCREENS)
+            wrtcCodecMismatch |= 1u << screenId;
+    }
+    uint8_t takeWrtcCodecMismatch() {
+        const uint8_t m = wrtcCodecMismatch;
+        wrtcCodecMismatch = 0;
+        return m;
+    }
+    // Video encoding failed and the connection dropped to the image encoders: the WebRTC media session,
+    // if any, has nothing left to carry and must be torn down.
+    void markWrtcEncoderFailed() { wrtcEncoderFailed = true; }
+    bool takeWrtcEncoderFailed() {
+        const bool failed = wrtcEncoderFailed;
+        wrtcEncoderFailed = false;
+        return failed;
+    }
 
     enum stateEnum {
       RFBSTATE_UNINITIALISED,
@@ -175,7 +240,19 @@ namespace rfb {
 
     stateEnum state() { return state_; }
 
-    rdr::S32 getPreferredEncoding() { return preferredEncoding; }
+    rdr::S32 getPreferredEncoding() const { return preferredEncoding; }
+
+    struct binaryClipboard_t {
+        char mime[32];
+        rdr::U32 id;
+        std::vector<unsigned char> data;
+    };
+
+    virtual bool sendWatermark() const {
+        return false;
+    }
+
+    virtual void watermarkWritten() {}
 
   protected:
     void setState(stateEnum s) { state_ = s; }
@@ -183,26 +260,38 @@ namespace rfb {
     void setReader(SMsgReader *r) { reader_ = r; }
     void setWriter(SMsgWriter *w) { writer_ = w; }
 
+    std::vector<binaryClipboard_t> binaryClipboard;
+
   private:
-    void writeFakeColourMap(void);
+    void writeFakeColourMap();
 
     bool readyForSetColourMapEntries;
 
-    void processVersionMsg();
-    void processSecurityTypeMsg();
+    bool processVersionMsg();
+    bool processSecurityTypeMsg();
     void processSecurityType(int secType);
-    void processSecurityMsg();
-    void processInitMsg();
+    bool processSecurityMsg();
+    bool processInitMsg();
 
     int defaultMajorVersion, defaultMinorVersion;
     rdr::InStream* is;
     rdr::OutStream* os;
+    network::ImageChannelStream *imageStream;
+    network::WebRTCMediaTransport *wrtcScreens[MAX_WEBRTC_SCREENS] = {};
+    uint8_t wrtcCodecMismatch = 0;
+    bool wrtcEncoderFailed = false;
     SMsgReader* reader_;
     SMsgWriter* writer_;
     SecurityServer security;
     SSecurity* ssecurity;
     stateEnum state_;
     rdr::S32 preferredEncoding;
+
+    char* clientClipboard;
+    bool hasLocalClipboard;
   };
 }
+
+#define WRITER_PERMS (AccessKeyEvents | AccessPtrEvents | AccessCutText | AccessSetDesktopSize)
+
 #endif

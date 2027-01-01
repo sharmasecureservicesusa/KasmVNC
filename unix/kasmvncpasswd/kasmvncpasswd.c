@@ -33,13 +33,15 @@
 
 static void usage(const char *prog)
 {
-  fprintf(stderr, "Usage: %s -u username [-wnod] [file]\n"
+  fprintf(stderr, "Usage: %s -u username [-wnod] [password_file]\n"
+                  "-r	Read permission\n"
                   "-w	Write permission\n"
                   "-o	Owner\n"
                   "-n	Don't change password, change permissions only\n"
                   "-d	Delete this user\n"
                   "\n"
-                  "The file is updated atomically.\n\n"
+                  "The password file is updated atomically.\n"
+                  "For more information, run \"man vncpasswd\".\n\n"
                   "To pass the password via a pipe, use\n"
                   "echo -e \"password\\npassword\\n\" | %s [-args]\n",
                   prog, prog);
@@ -62,10 +64,6 @@ static void enableEcho(unsigned char enable) {
   tcsetattr(fileno(stdin), TCSAFLUSH, &attrs);
 }
 
-static const char *encryptpw(const char *in) {
-  return crypt(in, "$5$kasm$");
-}
-
 static char* getpassword(const char* prompt, char *buf) {
   if (prompt && isatty(fileno(stdin))) fputs(prompt, stdout);
   enableEcho(0);
@@ -81,6 +79,7 @@ static char* getpassword(const char* prompt, char *buf) {
 
 static char pw1[4096];
 static char pw2[4096];
+static char hash[PASSWORD_LEN];
 
 static const char *readpassword() {
   while (1) {
@@ -110,7 +109,9 @@ static const char *readpassword() {
       continue;
     }
 
-    return encryptpw(pw1);
+    kasmpasswd_hash(pw1, hash);
+
+    return hash;
   }
 }
 
@@ -118,10 +119,10 @@ int main(int argc, char** argv)
 {
   const char *fname = NULL;
   const char *user = NULL;
-  const char args[] = "u:wnod";
+  const char args[] = "u:rwnod";
   int opt;
 
-  unsigned char nopass = 0, writer = 0, owner = 0, deleting = 0;
+  unsigned char nopass = 0, reader = 0, writer = 0, owner = 0, deleting = 0;
 
   while ((opt = getopt(argc, argv, args)) != -1) {
     switch (opt) {
@@ -134,6 +135,9 @@ int main(int argc, char** argv)
       break;
       case 'n':
         nopass = 1;
+      break;
+      case 'r':
+        reader = 1;
       break;
       case 'w':
         writer = 1;
@@ -150,7 +154,7 @@ int main(int argc, char** argv)
     }
   }
 
-  if (deleting && (nopass || writer || owner))
+  if (deleting && (nopass || reader || writer || owner))
     usage(argv[0]);
 
   if (!user)
@@ -175,10 +179,13 @@ int main(int argc, char** argv)
   if (nopass) {
     for (i = 0; i < set->num; i++) {
       if (!strcmp(set->entries[i].user, user)) {
+        set->entries[i].read = reader;
         set->entries[i].write = writer;
         set->entries[i].owner = owner;
 
-        writekasmpasswd(fname, set);
+        if (write_kasm_passwd(fname, set) == -1)
+            goto fail;
+
         return 0;
       }
     }
@@ -190,7 +197,9 @@ int main(int argc, char** argv)
       if (!strcmp(set->entries[i].user, user)) {
         set->entries[i].user[0] = '\0';
 
-        writekasmpasswd(fname, set);
+        if (write_kasm_passwd(fname, set) == -1)
+            goto fail;
+
         return 0;
       }
     }
@@ -211,11 +220,18 @@ int main(int argc, char** argv)
 
     strcpy(set->entries[i].user, user);
     strcpy(set->entries[i].password, encrypted);
+    set->entries[i].read = reader;
     set->entries[i].write = writer;
     set->entries[i].owner = owner;
 
-    writekasmpasswd(fname, set);
+    if (write_kasm_passwd(fname, set) == -1)
+        goto fail;
   }
 
   return 0;
+
+fail:
+    fprintf(stderr, "Failed to write passwd file\n");
+
+    return 1;
 }

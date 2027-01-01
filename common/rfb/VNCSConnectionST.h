@@ -27,20 +27,32 @@
 #ifndef __RFB_VNCSCONNECTIONST_H__
 #define __RFB_VNCSCONNECTIONST_H__
 
+#include <cstdint>
 #include <map>
+#include <set>
+#include <string>
+#include <vector>
 
+#include <rfb/webrtc/WebRTCController.h>
+#include <network/Socket.h>
 #include <rfb/Congestion.h>
 #include <rfb/EncodeManager.h>
 #include <rfb/SConnection.h>
 #include <rfb/Timer.h>
+#include <rfb/msgTypes.h>
+#include <rfb/unixRelayLimits.h>
+
+#include <rfb/encoders/EncoderProbe.h>
+#include "kasmpasswd.h"
 
 namespace rfb {
   class VNCServerST;
 
   class VNCSConnectionST : public SConnection,
-                           public Timer::Callback {
+                           public Timer::Callback,
+                           private WebRTCHost {
   public:
-    VNCSConnectionST(VNCServerST* server_, network::Socket* s, bool reverse);
+    VNCSConnectionST(VNCServerST* server_, network::Socket* s, const video_encoders::EncoderProbe &encoder_probe, bool reverse);
     virtual ~VNCSConnectionST();
 
     // Methods called from VNCServerST.  None of these methods ever knowingly
@@ -75,9 +87,16 @@ namespace rfb {
     void screenLayoutChangeOrClose(rdr::U16 reason);
     void setCursorOrClose();
     void bellOrClose();
-    void serverCutTextOrClose(const char *str, int len);
     void setDesktopNameOrClose(const char *name);
     void setLEDStateOrClose(unsigned int state);
+    void announceClipboardOrClose(bool available);
+    void announceTextInputFocusOrClose(bool focused, bool tapped, uint32_t touchId, const Rect &caret, const Rect &field);
+    void announceTextInputFieldsOrClose(const std::vector<Rect> &fields);
+    void clearBinaryClipboardData();
+    void sendBinaryClipboardDataOrClose(const char* mime, const unsigned char *data,
+                                        const unsigned len, const unsigned id);
+    void getBinaryClipboardData(const char* mime, const unsigned char **data,
+                                unsigned *len);
 
     // checkIdleTimeout() returns the number of milliseconds left until the
     // idle timeout expires.  If it has expired, the connection is closed and
@@ -97,6 +116,11 @@ namespace rfb {
     // cursor.
     void renderedCursorChange();
 
+    // cursorPositionChange() is called whenever the cursor has changed position by
+    // the server.  If the client supports being informed about these changes then
+    // it will arrange for the new cursor position to be sent to the client.
+    void cursorPositionChange();
+
     // needRenderedCursor() returns true if this client needs the server-side
     // rendered cursor.  This may be because it does not support local cursor
     // or because the current cursor position has not been set by this client.
@@ -106,9 +130,12 @@ namespace rfb {
         needsPermCheck = true;
     }
 
+    // Applies a pending permission recheck. Returns false if the connection was closed.
+    bool applyPendingPermCheck();
+
     network::Socket* getSock() { return sock; }
     void add_changed(const Region& region) { updates.add_changed(region); }
-    void add_changed_all() { updates.add_changed(server->pb->getRect()); }
+    void add_changed_all();
     void add_copied(const Region& dest, const Point& delta) {
       updates.add_copied(dest, delta);
     }
@@ -157,49 +184,131 @@ namespace rfb {
     void setStatus(int status);
     int getStatus();
 
+    void sendStats(const bool toClient = true) override;
+    void sendNetworkStats() override;
+    void sendSystemStats() override;
+    void handleFrameStats(rdr::U32 all, rdr::U32 render) override;
+    void keepAlive() override;
+    void handleLatencyMeasurementRequest(uint32_t measurementId) override;
+
+    bool is_owner() const {
+      bool read, write, owner;
+      if (getPerms(read, write, owner) && owner)
+        return true;
+      return false;
+    }
+
+    void setFrameTracking() {
+      frameTracking = true;
+    }
+
+    EncodeManager::codecstats_t getJpegStats() const {
+      return encodeManager.jpegstats;
+    }
+
+    EncodeManager::codecstats_t getWebpStats() const {
+      return encodeManager.webpstats;
+    }
+
+    unsigned getEncodingTime() const {
+      return encodeManager.getEncodingTime();
+    }
+    unsigned getScalingTime() const {
+      return encodeManager.getScalingTime();
+    }
+
+    bool isSubscribedToUnixRelay(const char *name) const {
+      unsigned i;
+      for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+        if (!strcmp(unixRelaySubscriptions[i], name))
+          return true;
+      }
+      return false;
+    }
+
+    virtual void sendUnixRelayData(const char name[], const unsigned char *buf,
+                                   const unsigned len);
+
+    bool sendWatermark() const;
+    void watermarkWritten() override { pendingWatermark = false; }
+    void requestWatermark() override { pendingWatermark = true; }
+
+    const std::string& getUsername() const { return clientUsername; }
+    void setUsername(const std::string& username) {
+      clientUsername = username.empty() ? "" : username;
+    }
+
+    // Returns connection time
+    time_t getConnectionTime() const { return connectionTime; }
+
+    // Returns access rights
+    AccessRights getAccessRights() const { return accessRights; }
   private:
+    ConnParams &connParams() override;
+    SMsgWriter *msgWriter() override;
+    SConnection::stateEnum connState() override;
+    const char *peerAddress() override;
+    void disconnect(const char *reason) override;
+    const ScreenSet &layout() override;
+    Rect fullFrameRect() override;
+    void markChanged(const Region &region) override;
+    void sendFramebufferUpdate() override;
+    void forceScreenKeyframe(uint8_t screenId) override;
+    void setScreenMaxBitrate(uint8_t screenId, int bps) override;
+    void resetEncoderZlib() override;
+    network::ImageChannelStream *imageStream() override;
+    void attachWrtcTransport(uint8_t screenId, network::WebRTCMediaTransport *t) override;
+    bool hasWrtcTransport() const override { return anyWrtcTransport(); }
+    uint8_t takeCodecMismatch() override { return takeWrtcCodecMismatch(); }
+    bool takeEncoderFailed() override { return takeWrtcEncoderFailed(); }
+
     // SConnection callbacks
 
     // These methods are invoked as callbacks from processMsg().  Note that
     // none of these methods should call any of the above methods which may
     // delete the SConnectionST object.
 
+    // Connection timestamp when user was authenticated
+    time_t connectionTime;
+
+
     virtual void authSuccess();
     virtual void queryConnection(const char* userName);
     virtual void clientInit(bool shared);
     virtual void setPixelFormat(const PixelFormat& pf);
-    virtual void pointerEvent(const Point& pos, int buttonMask);
+    virtual void pointerEvent(const Point& pos, int buttonMask, const bool skipClick, const bool skipRelease, int scrollX, int scrollY);
+    void directMouseEvent(int dx, int dy, int buttonMask, int scrollX, int scrollY) override;
+    void touchEvent(int x, int y, int type, uint32_t id) override;
+    void updatePointerClient(int button_mask);
     virtual void keyEvent(rdr::U32 keysym, rdr::U32 keycode, bool down);
-    virtual void clientCutText(const char* str, int len);
     virtual void framebufferUpdateRequest(const Rect& r, bool incremental);
     virtual void setDesktopSize(int fb_width, int fb_height,
                                 const ScreenSet& layout);
     virtual void fence(rdr::U32 flags, unsigned len, const char data[]);
     virtual void enableContinuousUpdates(bool enable,
                                          int x, int y, int w, int h);
+    virtual void handleClipboardAnnounce(bool available);
+    virtual void handleClipboardAnnounceBinary(const unsigned num, const char mimes[][32]);
+    virtual void webrtcSignal(rdr::U8 kind, rdr::U8 screenId, const char *payload, size_t len) override;
+    virtual void subscribeUnixRelay(const char *name);
+    virtual void unixRelay(const char *name, const rdr::U8 *buf, const unsigned len);
+      void videoEncodersRequest(std::vector<int32_t> const &encoders) override;
     virtual void supportsLocalCursor();
     virtual void supportsFence();
     virtual void supportsContinuousUpdates();
     virtual void supportsLEDState();
+    void supportsDirectMouse() override;
+    void supportsTouchEvents() override;
 
-    virtual void sendStats();
-    virtual bool canChangeKasmSettings() const {
+    bool isPointerEventValid();
+
+    bool canChangeKasmSettings() const override {
         return (accessRights & (AccessPtrEvents | AccessKeyEvents)) ==
                (AccessPtrEvents | AccessKeyEvents);
     }
 
-    // setAccessRights() allows a security package to limit the access rights
-    // of a VNCSConnectioST to the server.  These access rights are applied
-    // such that the actual rights granted are the minimum of the server's
-    // default access settings and the connection's access settings.
-    virtual void setAccessRights(AccessRights ar) {
-        accessRights = ar;
-
-        bool write, owner;
-        if (!getPerms(write, owner) || !write)
-            accessRights = (accessRights & ~(AccessPtrEvents | AccessKeyEvents));
-        needsPermCheck = false;
-    }
+    bool canReceiveClipboard() const override;
+    bool acceptsUnixRelay(const char *name) const override;
 
     // Timer callbacks
     virtual bool handleTimeout(Timer* t);
@@ -208,7 +317,9 @@ namespace rfb {
 
     bool isShiftPressed();
 
-    bool getPerms(bool &write, bool &owner) const;
+    bool getPerms(bool &read, bool &write, bool &owner) const;
+
+    bool checkOwnerConn() const;
 
     // Congestion control
     void writeRTTPing();
@@ -221,8 +332,11 @@ namespace rfb {
     void writeNoDataUpdate();
     void writeDataUpdate();
 
+    void writeBinaryClipboard();
+
     void screenLayoutChange(rdr::U16 reason);
     void setCursor();
+    void setCursorPos();
     void setDesktopName(const char *name);
     void setLEDState(unsigned int state);
     void setSocketTimeouts();
@@ -242,6 +356,7 @@ namespace rfb {
     Timer congestionTimer;
     Timer losslessTimer;
     Timer kbdLogTimer;
+    Timer binclipTimer;
 
     VNCServerST* server;
     SimpleUpdateTracker updates;
@@ -266,13 +381,15 @@ namespace rfb {
     rdr::U64 bstats_total[BS_NUM];
     struct timeval connStart;
 
-    char user[32];
+    char user[USERNAME_LEN];
     char kasmpasswdpath[4096];
     bool needsPermCheck;
 
     time_t lastEventTime;
     time_t pointerEventTime;
     Point pointerEventPos;
+    int pointerButtonMask = 0;
+    std::set<uint32_t> activeTouchIds;
     bool clientHasCursor;
     struct timeval lastRealUpdate;
     struct timeval lastClipboardOp;
@@ -284,6 +401,20 @@ namespace rfb {
     time_t startTime;
 
     std::vector<CopyPassRect> copypassed;
+
+    bool frameTracking;
+
+    char unixRelaySubscriptions[MAX_UNIX_RELAYS][MAX_UNIX_RELAY_NAME_LEN] = {};
+    bool complainedAboutNoViewRights;
+    std::string clientUsername;
+
+    bool pendingClientRefresh{false};
+    bool pendingWatermark{false};
+    uint32_t pendingLatencyMeasurementId{0};
+
+    // Declared last so it is destroyed first; the dtor calls shutdown() while
+    // the other members are still alive.
+    WebRTCController webrtc;
   };
 }
 #endif

@@ -17,38 +17,80 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307,
  * USA.
  */
-#include <stdio.h>
-#include <string.h>
 #include <rdr/InStream.h>
 #include <rdr/OutStream.h>
+#include <rfb/ConnParams.h>
 #include <rfb/Exception.h>
+#include <rfb/LogWriter.h>
+#include <rfb/SMsgHandler.h>
+#include <rfb/ServerCore.h>
+#include <rfb/clipboardTypes.h>
+#include <rfb/encoders/EncoderConfiguration.h>
 #include <rfb/encodings.h>
 #include <rfb/ledStates.h>
-#include <rfb/ConnParams.h>
-#include <rfb/ServerCore.h>
-#include <rfb/SMsgHandler.h>
 #include <rfb/util.h>
+#include <stdio.h>
+#include <string.h>
+#include <algorithm>
 
 using namespace rfb;
 
-ConnParams::ConnParams()
-  : majorVersion(0), minorVersion(0),
-    width(0), height(0), useCopyRect(false),
-    supportsLocalCursor(false), supportsLocalXCursor(false),
+static LogWriter vlog("CP");
+
+static void clientparlog(const char name[], const bool applied) {
+  vlog.debug("Client sent config param %s, %s",
+             name,
+             applied ? "applied" : "ignored due to -IgnoreClientSettingsKasm/lacking perms");
+}
+static void clientparlog(const char name[], int val, const bool applied) {
+  vlog.debug("Client sent config param %s %d, %s",
+             name, val,
+             applied ? "applied" : "ignored due to -IgnoreClientSettingsKasm/lacking perms");
+}
+
+ConnParams::ConnParams() :
+    majorVersion(0),
+    minorVersion(0),
+    width(0),
+    height(0),
+    useCopyRect(false),
+    supportsLocalCursor(false),
+    supportsLocalXCursor(false),
     supportsLocalCursorWithAlpha(false),
-    supportsDesktopResize(false), supportsExtendedDesktopSize(false),
-    supportsDesktopRename(false), supportsLastRect(false),
-    supportsLEDState(false), supportsQEMUKeyEvent(false),
+    supportsVMWareCursor(false),
+    supportsCursorPosition(false),
+    supportsDesktopResize(false),
+    supportsExtendedDesktopSize(false),
+    supportsDesktopRename(false),
+    supportsLastRect(false),
+    supportsLEDState(false),
+    supportsQEMUKeyEvent(false),
     supportsWEBP(false),
-    supportsSetDesktopSize(false), supportsFence(false),
+    supportsQOI(false),
+    supportsSetDesktopSize(false),
+    supportsFence(false),
     supportsContinuousUpdates(false),
-    compressLevel(2), qualityLevel(-1), fineQualityLevel(-1),
-    subsampling(subsampleUndefined), name_(0), verStrPos(0),
-    ledState_(ledUnknown), shandler(NULL)
-{
-  memset(kasmPassed, 0, KASM_NUM_SETTINGS);
-  setName("");
-  cursor_ = new Cursor(0, 0, Point(), NULL);
+    supportsExtendedClipboard(false),
+    supportsDisconnectNotify(false),
+    supportsDirectMouse(false),
+    supportsWebRTCMedia(false),
+    supportsImageChannel(false),
+    compressLevel(2),
+    qualityLevel(-1),
+    fineQualityLevel(-1),
+    subsampling(subsampleUndefined),
+    name_(0),
+    cursorPos_(0, 0),
+    verStrPos(0),
+    ledState_(ledUnknown),
+    shandler(NULL) {
+    memset(kasmPassed, 0, KASM_NUM_SETTINGS);
+    setName("");
+    cursor_ = new Cursor(0, 0, Point(), NULL);
+
+    clipFlags = clipboardUTF8 | clipboardRTF | clipboardHTML | clipboardRequest | clipboardNotify | clipboardProvide;
+    memset(clipSizes, 0, sizeof(clipSizes));
+    clipSizes[0] = 20 * 1024 * 1024;
 }
 
 ConnParams::~ConnParams()
@@ -60,7 +102,7 @@ ConnParams::~ConnParams()
 bool ConnParams::readVersion(rdr::InStream* is, bool* done)
 {
   if (verStrPos >= 12) return false;
-  while (is->checkNoWait(1) && verStrPos < 12) {
+  while (verStrPos < 12 && is->hasData(1)) {
     verStr[verStrPos++] = is->readU8();
   }
 
@@ -101,6 +143,11 @@ void ConnParams::setCursor(const Cursor& other)
   cursor_ = new Cursor(other);
 }
 
+void ConnParams::setCursorPos(const Point& pos)
+{
+    cursorPos_ = pos;
+}
+
 bool ConnParams::supportsEncoding(rdr::S32 encoding) const
 {
   return encodings_.count(encoding) != 0;
@@ -111,12 +158,17 @@ void ConnParams::setEncodings(int nEncodings, const rdr::S32* encodings)
   useCopyRect = false;
   supportsLocalCursor = false;
   supportsLocalCursorWithAlpha = false;
+  supportsVMWareCursor = false;
   supportsDesktopResize = false;
   supportsExtendedDesktopSize = false;
   supportsLocalXCursor = false;
   supportsLastRect = false;
   supportsQEMUKeyEvent = false;
   supportsWEBP = false;
+  supportsQOI = false;
+  supportsDisconnectNotify = false;
+  supportsDirectMouse = false;
+  supportsTouchEvents = false;
   compressLevel = -1;
   qualityLevel = -1;
   fineQualityLevel = -1;
@@ -125,48 +177,90 @@ void ConnParams::setEncodings(int nEncodings, const rdr::S32* encodings)
   encodings_.clear();
   encodings_.insert(encodingRaw);
 
-  bool canChangeSettings = !shandler || shandler->canChangeKasmSettings();
+  const bool canChangeSettings = !shandler || shandler->canChangeKasmSettings();
+  const bool can_apply = !rfb::Server::ignoreClientSettingsKasm && canChangeSettings;
 
   for (int i = nEncodings-1; i >= 0; i--) {
     switch (encodings[i]) {
     case encodingCopyRect:
       useCopyRect = true;
+      clientparlog("copyrect", true);
       break;
     case pseudoEncodingCursor:
       supportsLocalCursor = true;
+      clientparlog("cursor", true);
       break;
     case pseudoEncodingXCursor:
       supportsLocalXCursor = true;
+      clientparlog("xcursor", true);
       break;
     case pseudoEncodingCursorWithAlpha:
       supportsLocalCursorWithAlpha = true;
+      clientparlog("cursorWithAlpha", true);
+      break;
+    case pseudoEncodingVMwareCursor:
+      supportsVMWareCursor = true;
+      clientparlog("vmwareCursor", true);
       break;
     case pseudoEncodingDesktopSize:
       supportsDesktopResize = true;
+      clientparlog("desktopSize", true);
       break;
     case pseudoEncodingExtendedDesktopSize:
       supportsExtendedDesktopSize = true;
+      clientparlog("extendedDesktopSize", true);
+      break;
+    case pseudoEncodingVMwareCursorPosition:
+      supportsCursorPosition = true;
+      clientparlog("vmwareCursorPosition", true);
       break;
     case pseudoEncodingDesktopName:
       supportsDesktopRename = true;
+      clientparlog("desktopRename", true);
       break;
     case pseudoEncodingLastRect:
       supportsLastRect = true;
+      clientparlog("lastRect", true);
       break;
     case pseudoEncodingLEDState:
       supportsLEDState = true;
+      clientparlog("ledState", true);
       break;
     case pseudoEncodingQEMUKeyEvent:
       supportsQEMUKeyEvent = true;
+      clientparlog("qemuKeyEvent", true);
       break;
     case pseudoEncodingWEBP:
       supportsWEBP = true;
+      clientparlog("webp", true);
+      break;
+    case pseudoEncodingQOI:
+      supportsQOI = true;
+      clientparlog("qoi", true);
+      break;
+    case pseudoEncodingKasmDisconnectNotify:
+      supportsDisconnectNotify = true;
+      clientparlog("disconnectNotify", true);
+      break;
+    case pseudoEncodingDirectMouse:
+      supportsDirectMouse = true;
+      clientparlog("directMouse", true);
+      break;
+    case pseudoEncodingTouchEvents:
+      supportsTouchEvents = true;
+      clientparlog("touchEvents", true);
       break;
     case pseudoEncodingFence:
       supportsFence = true;
+      clientparlog("fence", true);
       break;
     case pseudoEncodingContinuousUpdates:
       supportsContinuousUpdates = true;
+      clientparlog("continuousUpdates", true);
+      break;
+    case pseudoEncodingExtendedClipboard:
+      supportsExtendedClipboard = true;
+      clientparlog("extendedClipboard", true);
       break;
     case pseudoEncodingSubsamp1X:
       subsampling = subsampleNone;
@@ -187,75 +281,160 @@ void ConnParams::setEncodings(int nEncodings, const rdr::S32* encodings)
       subsampling = subsample16X;
       break;
     case pseudoEncodingPreferBandwidth:
-      if (!rfb::Server::ignoreClientSettingsKasm && canChangeSettings)
-        Server::preferBandwidth.setParam();
+      if (can_apply)
+        Server::preferBandwidth.setParam(true);
+      clientparlog("preferBandwidth", can_apply);
       break;
     case pseudoEncodingMaxVideoResolution:
-      if (!rfb::Server::ignoreClientSettingsKasm && canChangeSettings)
+      if (can_apply)
         kasmPassed[KASM_MAX_VIDEO_RESOLUTION] = true;
       break;
     }
 
     if (encodings[i] >= pseudoEncodingCompressLevel0 &&
-        encodings[i] <= pseudoEncodingCompressLevel9)
+        encodings[i] <= pseudoEncodingCompressLevel9) {
       compressLevel = encodings[i] - pseudoEncodingCompressLevel0;
+      clientparlog("compressLevel", compressLevel, true);
+    }
 
     if (encodings[i] >= pseudoEncodingQualityLevel0 &&
-        encodings[i] <= pseudoEncodingQualityLevel9)
+        encodings[i] <= pseudoEncodingQualityLevel9) {
       qualityLevel = encodings[i] - pseudoEncodingQualityLevel0;
+      clientparlog("qualityLevel", qualityLevel, true);
+    }
 
     if (encodings[i] >= pseudoEncodingFineQualityLevel0 &&
-        encodings[i] <= pseudoEncodingFineQualityLevel100)
+        encodings[i] <= pseudoEncodingFineQualityLevel100) {
       fineQualityLevel = encodings[i] - pseudoEncodingFineQualityLevel0;
+      clientparlog("fineQualityLevel", fineQualityLevel, true);
+    }
 
-    if (!rfb::Server::ignoreClientSettingsKasm && canChangeSettings) {
-      if (encodings[i] >= pseudoEncodingJpegVideoQualityLevel0 &&
-          encodings[i] <= pseudoEncodingJpegVideoQualityLevel9)
-          Server::jpegVideoQuality.setParam(encodings[i] - pseudoEncodingJpegVideoQualityLevel0);
+    if (encodings[i] >= pseudoEncodingJpegVideoQualityLevel0 && encodings[i] <= pseudoEncodingJpegVideoQualityLevel9) {
+        if (can_apply)
+            Server::jpegVideoQuality.setParam(encodings[i] - pseudoEncodingJpegVideoQualityLevel0);
+        clientparlog("jpegVideoQuality", encodings[i] - pseudoEncodingJpegVideoQualityLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingWebpVideoQualityLevel0 &&
-          encodings[i] <= pseudoEncodingWebpVideoQualityLevel9)
-          Server::webpVideoQuality.setParam(encodings[i] - pseudoEncodingWebpVideoQualityLevel0);
+    if (encodings[i] >= pseudoEncodingWebpVideoQualityLevel0 && encodings[i] <= pseudoEncodingWebpVideoQualityLevel9) {
+        if (can_apply)
+            Server::webpVideoQuality.setParam(encodings[i] - pseudoEncodingWebpVideoQualityLevel0);
+        clientparlog("webpVideoQuality", encodings[i] - pseudoEncodingWebpVideoQualityLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingTreatLosslessLevel0 &&
-          encodings[i] <= pseudoEncodingTreatLosslessLevel10)
-          Server::treatLossless.setParam(encodings[i] - pseudoEncodingTreatLosslessLevel0);
+    if (encodings[i] >= pseudoEncodingTreatLosslessLevel0 && encodings[i] <= pseudoEncodingTreatLosslessLevel10) {
+        if (can_apply)
+            Server::treatLossless.setParam(encodings[i] - pseudoEncodingTreatLosslessLevel0);
+        clientparlog("treatLossless", encodings[i] - pseudoEncodingTreatLosslessLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingDynamicQualityMinLevel0 &&
-          encodings[i] <= pseudoEncodingDynamicQualityMinLevel9)
-          Server::dynamicQualityMin.setParam(encodings[i] - pseudoEncodingDynamicQualityMinLevel0);
+    if (encodings[i] >= pseudoEncodingDynamicQualityMinLevel0 && encodings[i] <= pseudoEncodingDynamicQualityMinLevel9) {
+        if (can_apply)
+            Server::dynamicQualityMin.setParam(encodings[i] - pseudoEncodingDynamicQualityMinLevel0);
+        clientparlog("dynamicQualityMin", encodings[i] - pseudoEncodingDynamicQualityMinLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingDynamicQualityMaxLevel0 &&
-          encodings[i] <= pseudoEncodingDynamicQualityMaxLevel9)
-          Server::dynamicQualityMax.setParam(encodings[i] - pseudoEncodingDynamicQualityMaxLevel0);
+    if (encodings[i] >= pseudoEncodingDynamicQualityMaxLevel0 && encodings[i] <= pseudoEncodingDynamicQualityMaxLevel9) {
+        if (can_apply)
+            Server::dynamicQualityMax.setParam(encodings[i] - pseudoEncodingDynamicQualityMaxLevel0);
+      clientparlog("dynamicQualityMax", encodings[i] - pseudoEncodingDynamicQualityMaxLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingVideoAreaLevel1 &&
-          encodings[i] <= pseudoEncodingVideoAreaLevel100)
-          Server::videoArea.setParam(encodings[i] - pseudoEncodingVideoAreaLevel1 + 1);
+    if (encodings[i] >= pseudoEncodingVideoAreaLevel1 && encodings[i] <= pseudoEncodingVideoAreaLevel100) {
+        if (can_apply)
+            Server::videoArea.setParam(encodings[i] - pseudoEncodingVideoAreaLevel1 + 1);
+        clientparlog("videoArea", encodings[i] - pseudoEncodingVideoAreaLevel1 + 1, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingVideoTimeLevel0 &&
-          encodings[i] <= pseudoEncodingVideoTimeLevel100)
-          Server::videoTime.setParam(encodings[i] - pseudoEncodingVideoTimeLevel0);
+    if (encodings[i] >= pseudoEncodingVideoTimeLevel0 && encodings[i] <= pseudoEncodingVideoTimeLevel100) {
+        if (can_apply)
+            Server::videoTime.setParam(encodings[i] - pseudoEncodingVideoTimeLevel0);
+        clientparlog("videoTime", encodings[i] - pseudoEncodingVideoTimeLevel0, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingVideoOutTimeLevel1 &&
-          encodings[i] <= pseudoEncodingVideoOutTimeLevel100)
-          Server::videoOutTime.setParam(encodings[i] - pseudoEncodingVideoOutTimeLevel1 + 1);
+    if (encodings[i] >= pseudoEncodingVideoOutTimeLevel1 && encodings[i] <= pseudoEncodingVideoOutTimeLevel100) {
+        if (can_apply)
+            Server::videoOutTime.setParam(encodings[i] - pseudoEncodingVideoOutTimeLevel1 + 1);
+        clientparlog("videoOutTime", encodings[i] - pseudoEncodingVideoOutTimeLevel1 + 1, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingFrameRateLevel10 &&
-          encodings[i] <= pseudoEncodingFrameRateLevel60)
-          Server::frameRate.setParam(encodings[i] - pseudoEncodingFrameRateLevel10 + 10);
+    if (encodings[i] >= pseudoEncodingFrameRateLevel10 && encodings[i] <= pseudoEncodingFrameRateLevel120) {
+        const auto new_frame_rate = encodings[i] - pseudoEncodingFrameRateLevel10 + 10;
+        if (can_apply)
+            Server::frameRate.setParam(new_frame_rate);
+        clientparlog("frameRate", new_frame_rate, can_apply);
+    }
 
-      if (encodings[i] >= pseudoEncodingVideoScalingLevel0 &&
-          encodings[i] <= pseudoEncodingVideoScalingLevel9)
-          Server::videoScaling.setParam(encodings[i] - pseudoEncodingVideoScalingLevel0);
+    if (encodings[i] >= pseudoEncodingVideoScalingLevel0 && encodings[i] <= pseudoEncodingVideoScalingLevel9) {
+        if (can_apply)
+            Server::videoScaling.setParam(encodings[i] - pseudoEncodingVideoScalingLevel0);
+        clientparlog("videoScaling", encodings[i] - pseudoEncodingVideoScalingLevel0, can_apply);
+    }
+
+      //        encs.push(encodings.pseudoEncodingStreamingMode + this.streamMode);
+
+    // if (encodings[i] >= pseudoEncodingHardwareProfile0 && encodings[i] <= pseudoEncodingHardwareProfile4) {
+    //     if (appliable)
+    //         Server::hardwareProfile.setParam(encodings[i] - pseudoEncodingHardwareProfile0);
+    //     clientparlog("hardwareProfile", encodings[i] - pseudoEncodingHardwareProfile0, appliable);
+    // }
+
+    if (encodings[i] >= pseudoEncodingGOP1 && encodings[i] <= pseudoEncodingGOP60) {
+        if (can_apply)
+            Server::groupOfPicture.setParam(encodings[i] - pseudoEncodingGOP1);
+        clientparlog("groupOfPicture", encodings[i] - pseudoEncodingGOP1, can_apply);
+    }
+
+    if (encodings[i] >= pseudoEncodingStreamingVideoQualityLevel0 && encodings[i] <= pseudoEncodingStreamingVideoQualityLevel63) {
+        const auto &config = EncoderConfiguration::get_configuration(encoder_config.encoder);
+        const auto value = config.quality.max - encodings[i] + pseudoEncodingStreamingVideoQualityLevel0;
+        if (can_apply)
+            Server::videoQualityCRFCQP.setParam(value);
+        clientparlog("videoQualityCRFCQP", value, can_apply);
+    }
+
+    if (encodings[i] >= pseudoEncodingStreamingModeAV1QSV && encodings[i] <= pseudoEncodingStreamingModeJpegWebp) {
+        if (can_apply) {
+            const auto encoder = KasmVideoEncoders::from_encoding(encodings[i]);
+            auto iter = std::find_if(available_encoders.begin(),
+                available_encoders.end(),
+                [encoder](const KasmVideoEncoders::EncoderConfig &config) { return config.encoder == encoder; });
+            const auto cfg = (iter != available_encoders.end()) ? *iter : KasmVideoEncoders::EncoderConfig{encoder};
+            if (deferEncoderConfig)
+                pendingEncoderConfig = cfg;
+            else
+                encoder_config = cfg;
+        }
+        clientparlog("Encoder", encodings[i], can_apply);
     }
 
     if (encodings[i] > 0)
       encodings_.insert(encodings[i]);
   }
+
+  recomputeCopyRect();
+}
+
+void ConnParams::recomputeCopyRect()
+{
+  useCopyRect = supportsEncoding(encodingCopyRect) && !supportsQOI && !supportsImageChannel &&
+                !Server::DLP_WatermarkImage[0];
 }
 
 void ConnParams::setLEDState(unsigned int state)
 {
   ledState_ = state;
+}
+
+void ConnParams::setClipboardCaps(rdr::U32 flags, const rdr::U32* lengths)
+{
+  int i, num;
+
+  clipFlags = flags;
+
+  num = 0;
+  for (i = 0;i < 16;i++) {
+    if (!(flags & (1 << i)))
+      continue;
+    clipSizes[i] = lengths[num++];
+  }
 }

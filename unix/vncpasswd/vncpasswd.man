@@ -1,59 +1,118 @@
 .TH vncpasswd 1 "" "KasmVNC" "Virtual Network Computing"
 .SH NAME
-vncpasswd \- change the VNC password
+vncpasswd \- setup VNC users and passwords
 .SH SYNOPSIS
-\fBvncpasswd\fR [\fIpasswd-file\fR]
+\fBvncpasswd\fR \fB-u\fR \fIusername\fR [\fB-rwon\fR] [\fIpasswd-file\fR]
 .br
-\fBvncpasswd\fR \-f
+\fBvncpasswd\fR \fB-u\fR \fIusername\fR \fB-d\fR [\fIpasswd-file\fR]
 .SH DESCRIPTION
 .B vncpasswd
-allows you to set the password used to access VNC desktops.  Its default
-behavior is to prompt for a VNC password and then store an obfuscated version
-of this password to \fIpasswd-file\fR (or to $HOME/.vnc/passwd if no password
-file is specified.)  The \fBvncserver\fP script runs \fBvncpasswd\fP the first
-time you start a VNC desktop, and it invokes \fBXvnc\fP with the appropriate
-\fB\-rfbauth\fP option.  \fBvncviewer\fP can also be given a password file to
-use via the \fB\-passwd\fP option.
+allows you to add users and passwords used to access VNC desktops. Multiple
+users can be added, each with its own permissions.
+You can grant view permission (\fB-r\fR), view and control permission (use of
+mouse and keyboard) (\fB-w\fR), and user management permission
+(\fB-o\fR).  When updating an existing user, the specified permissions replace
+all previously assigned permissions. Any permissions not specified are revoked.
+See OPTIONS below for details.
 
-The password must be at least six characters long (unless the \fB\-f\fR
-command-line option is used-- see below), and only the first eight
-characters are significant.  Note that the stored password is \fBnot\fP
-encrypted securely - anyone who has access to this file can trivially find out
-the plain-text password, so \fBvncpasswd\fP always sets appropriate permissions
-(read and write only by the owner.)  However, when accessing a VNC desktop, a
-challenge-response mechanism is used over the wire making it hard for anyone to
-crack the password simply by snooping on the network.
+Its default behavior is to prompt for a VNC password and then store an
+obfuscated version of this password to \fIpasswd-file\fR (or to
+$HOME/.kasmpasswd if no password file is specified.)  The \fBvncserver\fP script
+will ask you to add a user the first time you start a VNC desktop. HTTP Basic
+Authentication will be used to ask for username and password, when you connect.
+
+The password must be at least six characters long (maximum of 128 characters).
+Note that the stored password is \fBnot\fP encrypted securely - anyone who has
+access to this file can trivially find out the plain-text password, so
+\fBvncpasswd\fP always sets appropriate permissions (read and write only by the
+owner.)  However, when accessing a VNC desktop, a challenge-response mechanism
+is used over the wire making it hard for anyone to crack the password simply by
+snooping on the network.
 
 .SH OPTIONS
 
 .TP
-.B \-f
-Filter mode.  Read a plain-text password from stdin and write an encrypted
-version to stdout.  Note that in filter mode, short or even empty passwords
-will be silently accepted.
+.B \-u \fIusername\fR
 
-A view-only password must be separated from the normal password by a newline
-character.
+Specify the username. Multiple users can be configured.
 
+.TP
+.B \-r
+
+View permission. Allow the user to view remote desktop.
+This permission is included with \fB-w\fR.
+
+.TP
+.B \-w
+
+Write permission. Allow the user to view and control remote desktop with mouse
+and keyboard. The \fB-r\fR option is not required when \fB-w\fR is specified.
+
+.TP
+.B \-o
+
+Owner permission. Allow the user to add/delete users and change their
+permissions.
+
+.TP
+.B \-d
+
+Delete the user specified with \fB-u\fR. You need the owner permission for that.
+
+.TP
+.B \-n
+
+Don't update the user's password, while updating permissions.
 
 .SH FILES
 .TP
-$HOME/.vnc/passwd
+$HOME/.kasmpasswd
 Default location of the VNC password file.
 
+.SH EXAMPLES
+.TP
+Create a new user foo that can view and control remote desktop:
+$ vncpasswd -u foo -w
+
+.TP
+Change user foo from write access to view-only access. Don't touch the password:
+$ vncpasswd -u foo -r -n
+
+.TP
+Create a new user foo that can view remote desktop, but can't use mouse and keyboard:
+$ vncpasswd -u foo -r
+
+.TP
+Create a new user foo that can add new users AND view and control remote desktop:
+$ vncpasswd -u foo -ow
+
+.TP
+Delete user foo:
+$ vncpasswd -u foo -d
+
+.TP
+Allow existing user foo to view remote desktop, use mouse and keyboard. Write permission (\fB-w\fR) is granted, all other permissions are revoked. Don't touch password.
+$ vncpasswd -u foo -w -n
+
+.TP
+Remove all permissions from existing user foo and prompt for a new password.  The user will no longer be able to view or control remote desktops.
+$ vncpasswd -u foo
+
 .SH SEE ALSO
-.BR vncviewer (1),
 .BR vncserver (1),
-.BR Xvnc (1)
+.BR Xvnc (1),
 .BR vncconfig (1),
 .br
 http://kasmweb.com
 
 .SH AUTHORS
-Tristan Richardson, RealVNC Ltd., Antoine Martin, D. R. Commander and others.
+Kasm Technologies Corp., Tristan Richardson, RealVNC Ltd., D. R. Commander and others.
 
 VNC was originally developed by the RealVNC team while at Olivetti
 Research Ltd / AT&T Laboratories Cambridge.  TightVNC additions were
 implemented by Constantin Kaplinsky. Many other people have since
-participated in development, testing and support. This manual is part
-of the KasmVNC software suite.
+participated in development, testing and support. KasmVNC has since
+forked the project and has added many modern features and made
+the solution web native.
+
+This manual is part of the KasmVNC software suite.

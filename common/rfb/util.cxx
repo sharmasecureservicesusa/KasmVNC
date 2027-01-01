@@ -1,4 +1,5 @@
 /* Copyright (C) 2002-2005 RealVNC Ltd.  All Rights Reserved.
+ * Copyright 2011-2019 Pierre Ossman for Cendio AB
  * 
  * This is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,8 +21,9 @@
 #include <config.h>
 #endif
 
-#include <stdarg.h>
-#include <stdio.h>
+#include <cstdarg>
+#include <cstdio>
+#include <ctime>
 #include <sys/time.h>
 
 #include <rfb/util.h>
@@ -60,6 +62,10 @@ namespace rfb {
   };
 
   void strFree(char* s) {
+    delete [] s;
+  }
+
+  void strFree(wchar_t* s) {
     delete [] s;
   }
 
@@ -107,26 +113,497 @@ namespace rfb {
     dest[src ? destlen-1 : 0] = 0;
   }
 
-  unsigned msBetween(const struct timeval *first,
-                     const struct timeval *second)
+  char* convertLF(const char* src, size_t bytes)
   {
-    unsigned diff;
+    char* buffer;
+    size_t sz;
 
-    diff = (second->tv_sec - first->tv_sec) * 1000;
+    char* out;
+    const char* in;
+    size_t in_len;
 
-    diff += second->tv_usec / 1000;
-    diff -= first->tv_usec / 1000;
+    // Always include space for a NULL
+    sz = 1;
 
-    return diff;
+    // Compute output size
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      if (*in != '\r') {
+        sz++;
+        in++;
+        in_len--;
+        continue;
+      }
+
+      if ((in_len < 2) || (*(in+1) != '\n'))
+        sz++;
+
+      in++;
+      in_len--;
+    }
+
+    // Alloc
+    buffer = new char[sz];
+    memset(buffer, 0, sz);
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      if (*in != '\r') {
+        *out++ = *in++;
+        in_len--;
+        continue;
+      }
+
+      if ((in_len < 2) || (*(in+1) != '\n'))
+        *out++ = '\n';
+
+      in++;
+      in_len--;
+    }
+
+    return buffer;
   }
 
-  unsigned msSince(const struct timeval *then)
+  char* convertCRLF(const char* src, size_t bytes)
   {
-    struct timeval now;
+    char* buffer;
+    size_t sz;
 
-    gettimeofday(&now, NULL);
+    char* out;
+    const char* in;
+    size_t in_len;
+
+    // Always include space for a NULL
+    sz = 1;
+
+    // Compute output size
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      sz++;
+
+      if (*in == '\r') {
+        if ((in_len < 2) || (*(in+1) != '\n'))
+          sz++;
+      } else if (*in == '\n') {
+        if ((in == src) || (*(in-1) != '\r'))
+          sz++;
+      }
+
+      in++;
+      in_len--;
+    }
+
+    // Alloc
+    buffer = new char[sz];
+    memset(buffer, 0, sz);
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      if (*in == '\n') {
+        if ((in == src) || (*(in-1) != '\r'))
+          *out++ = '\r';
+      }
+
+      *out = *in;
+
+      if (*in == '\r') {
+        if ((in_len < 2) || (*(in+1) != '\n')) {
+          out++;
+          *out = '\n';
+        }
+      }
+
+      out++;
+      in++;
+      in_len--;
+    }
+
+    return buffer;
+  }
+
+  size_t ucs4ToUTF8(unsigned src, char* dst) {
+    if (src < 0x80) {
+      *dst++ = src;
+      *dst++ = '\0';
+      return 1;
+    } else if (src < 0x800) {
+      *dst++ = 0xc0 | (src >> 6);
+      *dst++ = 0x80 | (src & 0x3f);
+      *dst++ = '\0';
+      return 2;
+    } else if (src < 0x10000) {
+      *dst++ = 0xe0 | (src >> 12);
+      *dst++ = 0x80 | ((src >> 6) & 0x3f);
+      *dst++ = 0x80 | (src & 0x3f);
+      *dst++ = '\0';
+      return 3;
+    } else if (src < 0x110000) {
+      *dst++ = 0xf0 | (src >> 18);
+      *dst++ = 0x80 | ((src >> 12) & 0x3f);
+      *dst++ = 0x80 | ((src >> 6) & 0x3f);
+      *dst++ = 0x80 | (src & 0x3f);
+      *dst++ = '\0';
+      return 4;
+    } else {
+      return ucs4ToUTF8(0xfffd, dst);
+    }
+  }
+
+  size_t utf8ToUCS4(const char* src, size_t max, unsigned* dst) {
+    size_t count, consumed;
+
+    *dst = 0xfffd;
+
+    if (max == 0)
+      return 0;
+
+    consumed = 1;
+
+    if ((*src & 0x80) == 0) {
+      *dst = *src;
+      count = 0;
+    } else if ((*src & 0xe0) == 0xc0) {
+      *dst = *src & 0x1f;
+      count = 1;
+    } else if ((*src & 0xf0) == 0xe0) {
+      *dst = *src & 0x0f;
+      count = 2;
+    } else if ((*src & 0xf8) == 0xf0) {
+      *dst = *src & 0x07;
+      count = 3;
+    } else {
+      // Invalid sequence, consume all continuation characters
+      src++;
+      max--;
+      while ((max-- > 0) && ((*src++ & 0xc0) == 0x80))
+        consumed++;
+      return consumed;
+    }
+
+    src++;
+    max--;
+
+    while (count--) {
+      consumed++;
+
+      // Invalid or truncated sequence?
+      if ((max == 0) || ((*src & 0xc0) != 0x80)) {
+        *dst = 0xfffd;
+        return consumed;
+      }
+
+      *dst <<= 6;
+      *dst |= *src & 0x3f;
+
+      src++;
+      max--;
+    }
+
+    return consumed;
+  }
+
+  size_t ucs4ToUTF16(unsigned src, wchar_t* dst) {
+    if ((src < 0xd800) || ((src >= 0xe000) && (src < 0x10000))) {
+      *dst++ = src;
+      *dst++ = L'\0';
+      return 1;
+    } else if ((src >= 0x10000) && (src < 0x110000)) {
+      src -= 0x10000;
+      *dst++ = 0xd800 | ((src >> 10) & 0x03ff);
+      *dst++ = 0xdc00 | (src & 0x03ff);
+      *dst++ = L'\0';
+      return 2;
+    } else {
+      return ucs4ToUTF16(0xfffd, dst);
+    }
+  }
+
+  size_t utf16ToUCS4(const wchar_t* src, size_t max, unsigned* dst) {
+    *dst = 0xfffd;
+
+    if (max == 0)
+      return 0;
+
+    if ((*src < 0xd800) || (*src >= 0xe000)) {
+      *dst = *src;
+      return 1;
+    }
+
+    if (*src & 0x0400) {
+      size_t consumed;
+
+      // Invalid sequence, consume all continuation characters
+      consumed = 0;
+      while ((max > 0) && (*src & 0x0400)) {
+        src++;
+        max--;
+        consumed++;
+      }
+
+      return consumed;
+    }
+
+    *dst = *src++;
+    max--;
+
+    // Invalid or truncated sequence?
+    if ((max == 0) || ((*src & 0xfc00) != 0xdc00)) {
+      *dst = 0xfffd;
+      return 1;
+    }
+
+    *dst = 0x10000 + ((*dst & 0x03ff) << 10);
+    *dst |= *src & 0x3ff;
+
+    return 2;
+  }
+
+  char* latin1ToUTF8(const char* src, size_t bytes) {
+    char* buffer;
+    size_t sz;
+
+    char* out;
+    const char* in;
+    size_t in_len;
+
+    // Always include space for a NULL
+    sz = 1;
+
+    // Compute output size
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      char buf[5];
+      sz += ucs4ToUTF8(*(const unsigned char*)in, buf);
+      in++;
+      in_len--;
+    }
+
+    // Alloc
+    buffer = new char[sz];
+    memset(buffer, 0, sz);
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      out += ucs4ToUTF8(*(const unsigned char*)in, out);
+      in++;
+      in_len--;
+    }
+
+    return buffer;
+  }
+
+  char* utf8ToLatin1(const char* src, size_t bytes) {
+    char* buffer;
+    size_t sz;
+
+    char* out;
+    const char* in;
+    size_t in_len;
+
+    // Always include space for a NULL
+    sz = 1;
+
+    // Compute output size
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+
+      len = utf8ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+      sz++;
+    }
+
+    // Alloc
+    buffer = new char[sz];
+    memset(buffer, 0, sz);
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+
+      len = utf8ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+
+      if (ucs > 0xff)
+        *out++ = '?';
+      else
+        *out++ = (unsigned char)ucs;
+    }
+
+    return buffer;
+  }
+
+  char* utf16ToUTF8(const wchar_t* src, size_t units)
+  {
+    char* buffer;
+    size_t sz;
+
+    char* out;
+    const wchar_t* in;
+    size_t in_len;
+
+    // Always include space for a NULL
+    sz = 1;
+
+    // Compute output size
+    in = src;
+    in_len = units;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+      char buf[5];
+
+      len = utf16ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+
+      sz += ucs4ToUTF8(ucs, buf);
+    }
+
+    // Alloc
+    buffer = new char[sz];
+    memset(buffer, 0, sz);
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = units;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+
+      len = utf16ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+
+      out += ucs4ToUTF8(ucs, out);
+    }
+
+    return buffer;
+  }
+
+  wchar_t* utf8ToUTF16(const char* src, size_t bytes)
+  {
+    wchar_t* buffer;
+    size_t sz;
+
+    wchar_t* out;
+    const char* in;
+    size_t in_len;
+
+    // Always include space for a NULL
+    sz = 1;
+
+    // Compute output size
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+      wchar_t buf[3];
+
+      len = utf8ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+
+      sz += ucs4ToUTF16(ucs, buf);
+    }
+
+    // Alloc
+    buffer = new wchar_t[sz];
+    memset(buffer, 0, sz * sizeof(wchar_t));
+
+    // And convert
+    out = buffer;
+    in = src;
+    in_len = bytes;
+    while ((in_len > 0) && (*in != '\0')) {
+      size_t len;
+      unsigned ucs;
+
+      len = utf8ToUCS4(in, in_len, &ucs);
+      in += len;
+      in_len -= len;
+
+      out += ucs4ToUTF16(ucs, out);
+    }
+
+    return buffer;
+  }
+
+  template <TimeType T>
+  unsigned msBetween(const T *first, const T *second)
+  {
+      unsigned diff = (second->tv_sec - first->tv_sec) * 1000;
+
+      if constexpr (std::is_same_v<T, timeval>) {
+          diff += (second->tv_usec - first->tv_usec) / 1000;
+      } else {
+          diff += (second->tv_nsec - first->tv_nsec) / 1000000;
+      }
+
+      return diff;
+  }
+
+  template <TimeType T>
+  uint64_t usBetween(const T *first, const T *second) {
+      int64_t diff = (second->tv_sec - first->tv_sec) * 1000000;
+
+      if constexpr (std::is_same_v<T, timeval>) {
+          diff += second->tv_usec - first->tv_usec;
+      } else {
+          diff += (second->tv_nsec - first->tv_nsec) / 1000;
+      }
+
+      return diff;
+  }
+
+  template <TimeType T>
+  unsigned msSince(const T *then)
+  {
+      T now;
+      if constexpr (std::is_same_v<T, timeval>)
+          gettimeofday(&now, NULL);
+      else
+          clock_gettime(CLOCK_MONOTONIC, &now);
 
     return msBetween(then, &now);
+  }
+
+  template <TimeType T>
+  uint64_t usSince(const T *then) {
+      T now;
+      if constexpr (std::is_same_v<T, timeval>)
+          gettimeofday(&now, nullptr);
+      else
+          clock_gettime(CLOCK_MONOTONIC, &now);
+
+      return usBetween(then, &now);
+  }
+
+  uint64_t elapsedMs(std::chrono::high_resolution_clock::time_point start)
+  {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count();
   }
 
   bool isBefore(const struct timeval *first,
@@ -182,4 +659,81 @@ namespace rfb {
                     sizeof(iecPrefixes)/sizeof(*iecPrefixes),
                     precision);
   }
+
+  std::string get_default_name(const std::string& str) {
+    std::string default_name =str;
+    //Remove IP and other network info since only username needed
+    auto atPos = default_name.find('@');
+    if (atPos != std::string::npos) {
+      default_name.erase(atPos);
+    }
+
+    if (default_name.empty()) {
+      default_name = "username_unavailable";
+    }
+    else {
+      // Replace special characters
+      for (size_t i = 0; i < default_name.length(); i++) {
+        if (default_name[i] == '.' || default_name[i] == ':') {
+          default_name[i] = '_';
+        }
+      }
+    }
+
+    return default_name;
+
+  }
+  std::string formatUsersToJson(const std::vector<SessionInfo> & users)
+  {
+    std::string usersList = "[";
+    bool firstUser = true;
+    for (const auto&[userName, connectionTime] : users)
+    {
+      std::string username =userName;
+      time_t connTime = connectionTime;
+      char timeStr[32];
+      strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", gmtime(&connTime));
+
+      if (!firstUser) {
+        usersList.append( ",");
+      }
+      firstUser = false;
+
+      std::string userEntry = "{\"username\":\"";
+      userEntry.append(username);
+      userEntry.append( "\", \"connected_since\":\"");
+      userEntry.append(timeStr);
+      userEntry.append("\"}");
+
+      usersList.append(userEntry);
+    }
+    usersList += "]";
+    usersList = "{\"users\": " + usersList + "} ";
+    return usersList;
+  }
+
+  int64_t monotonicNowNs() noexcept
+  {
+      timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      return now.tv_sec * 1000000000LL + now.tv_nsec;
+  }
+
+  bool iceFailedFor(int64_t failedSinceNs, int64_t nowNs, int64_t graceNs) noexcept
+  {
+      if (failedSinceNs == 0)
+          return false;
+      return (nowNs - failedSinceNs) > graceNs;
+  }
+
+    template unsigned msBetween<timeval>(const timeval *first, const timeval *second);
+    template unsigned msBetween<timespec>(const timespec *first, const timespec *second);
+    template uint64_t usBetween<timeval>(const timeval *first, const timeval *second);
+    template uint64_t usBetween<timespec>(const timespec *first, const timespec *second);
+
+    template unsigned msSince<timeval>(const timeval *then);
+    template unsigned msSince<timespec>(const timespec *then);
+    template uint64_t usSince<timeval>(const timeval *then);
+    template uint64_t usSince<timespec>(const timespec *then);
 };
+

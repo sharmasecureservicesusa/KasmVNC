@@ -2,6 +2,11 @@ FROM debian:bullseye
 
 ENV DEBIAN_FRONTEND noninteractive
 
+RUN echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260825T000000Z/ bullseye main" > /etc/apt/sources.list && \
+    echo "deb-src [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260825T000000Z/ bullseye main" >> /etc/apt/sources.list && \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20260825T000000Z/ bullseye-security main" >> /etc/apt/sources.list && \
+    echo "deb-src [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20260825T000000Z/ bullseye-security main" >> /etc/apt/sources.list
+
 RUN apt-get update && \
       apt-get -y install vim build-essential devscripts equivs
 
@@ -9,4 +14,8 @@ RUN apt-get update && \
 COPY ./debian/control /tmp
 RUN apt-get update && echo YYY | mk-build-deps --install --remove /tmp/control
 
-USER 1000
+ENV SCRIPTS_DIR=/tmp/scripts
+COPY builder/scripts $SCRIPTS_DIR
+
+ARG OUTPUT_OWNER_UID
+RUN $SCRIPTS_DIR/add-docker-user "$OUTPUT_OWNER_UID"

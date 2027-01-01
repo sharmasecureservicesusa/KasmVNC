@@ -23,9 +23,11 @@
 #ifndef __RFB_SMSGWRITER_H__
 #define __RFB_SMSGWRITER_H__
 
+#include <string>
 #include <rdr/types.h>
-#include <rfb/encodings.h>
 #include <rfb/ScreenSet.h>
+#include <rfb/SConnection.h>
+#include <vector>
 
 namespace rdr { class OutStream; }
 
@@ -36,86 +38,113 @@ namespace rfb {
 
   class SMsgWriter {
   public:
-    SMsgWriter(ConnParams* cp, rdr::OutStream* os);
-    virtual ~SMsgWriter();
+      SMsgWriter(ConnParams *cp, rdr::OutStream *os, rdr::OutStream *imageOs = nullptr);
+      virtual ~SMsgWriter() = default;
 
-    // writeServerInit() must only be called at the appropriate time in the
-    // protocol initialisation.
-    void writeServerInit();
+      // writeServerInit() must only be called at the appropriate time in the
+      // protocol initialisation.
+      void writeServerInit();
 
-    // Methods to write normal protocol messages
+      // Methods to write normal protocol messages
 
-    // writeSetColourMapEntries() writes a setColourMapEntries message, using
-    // the given colour entries.
-    void writeSetColourMapEntries(int firstColour, int nColours,
-                                  const rdr::U16 red[],
-                                  const rdr::U16 green[],
-                                  const rdr::U16 blue[]);
+      // writeSetColourMapEntries() writes a setColourMapEntries message, using
+      // the given colour entries.
+      void writeSetColourMapEntries(
+          int firstColour, int nColours, const rdr::U16 red[], const rdr::U16 green[], const rdr::U16 blue[]);
 
-    // writeBell() and writeServerCutText() do the obvious thing.
-    void writeBell();
-    void writeServerCutText(const char* str, int len);
-    void writeStats(const char* str, int len);
+      // writeBell() and writeServerCutText() do the obvious thing.
+      void writeBell();
 
-    // writeFence() sends a new fence request or response to the client.
-    void writeFence(rdr::U32 flags, unsigned len, const char data[]);
+      void writeBinaryClipboard(const std::vector<SConnection::binaryClipboard_t> &b);
 
-    // writeEndOfContinuousUpdates() indicates that we have left continuous
-    // updates mode.
-    void writeEndOfContinuousUpdates();
+      void writeStats(int msg_type, const char *str, size_t len);
 
-    // writeSetDesktopSize() won't actually write immediately, but will
-    // write the relevant pseudo-rectangle as part of the next update.
-    bool writeSetDesktopSize();
-    // Same thing for the extended version. The first version queues up a
-    // generic update of the current server state, but the second queues a
-    // specific message.
-    bool writeExtendedDesktopSize();
-    bool writeExtendedDesktopSize(rdr::U16 reason, rdr::U16 result,
-                                  int fb_width, int fb_height,
-                                  const ScreenSet& layout);
+      void writeRequestFrameStats();
 
-    bool writeSetDesktopName();
+      // writeFence() sends a new fence request or response to the client.
+      void writeFence(rdr::U32 flags, unsigned len, const char data[]);
 
-    // Like setDesktopSize, we can't just write out a cursor message
-    // immediately. 
-    bool writeSetCursor();
-    bool writeSetXCursor();
-    bool writeSetCursorWithAlpha();
+      // writeEndOfContinuousUpdates() indicates that we have left continuous
+      // updates mode.
+      void writeEndOfContinuousUpdates();
 
-    // Same for LED state message
-    bool writeLEDState();
+      // writeSetDesktopSize() won't actually write immediately, but will
+      // write the relevant pseudo-rectangle as part of the next update.
+      bool writeSetDesktopSize();
+      // Same thing for the extended version. The first version queues up a
+      // generic update of the current server state, but the second queues a
+      // specific message.
+      bool writeExtendedDesktopSize();
+      bool writeExtendedDesktopSize(
+          rdr::U16 reason, rdr::U16 result, int fb_width, int fb_height, const ScreenSet &layout);
 
-    // And QEMU keyboard event handshake
-    bool writeQEMUKeyEvent();
+      bool writeSetDesktopName();
 
-    // needFakeUpdate() returns true when an immediate update is needed in
-    // order to flush out pseudo-rectangles to the client.
-    bool needFakeUpdate();
+      // Like setDesktopSize, we can't just write out a cursor message
+      // immediately.
+      bool writeSetCursor();
+      bool writeSetXCursor();
+      bool writeSetCursorWithAlpha();
+      bool writeSetVMwareCursor();
 
-    // needNoDataUpdate() returns true when an update without any
-    // framebuffer changes need to be sent (using writeNoDataUpdate()).
-    // Commonly this is an update that modifies the size of the framebuffer
-    // or the screen layout.
-    bool needNoDataUpdate();
+      // Notifies the client that the cursor pointer was moved by the server.
+      void writeCursorPos();
 
-    // writeNoDataUpdate() write a framebuffer update containing only
-    // pseudo-rectangles.
-    void writeNoDataUpdate();
+      // Same for LED state message
+      bool writeLEDState();
 
-    // writeFramebufferUpdateStart() initiates an update which you can fill
-    // in using writeCopyRect() and encoders. Finishing the update by calling
-    // writeFramebufferUpdateEnd().
-    void writeFramebufferUpdateStart(int nRects);
-    void writeFramebufferUpdateEnd();
+      // And QEMU keyboard event handshake
+      bool writeQEMUKeyEvent();
 
-    // There is no explicit encoder for CopyRect rects.
-    void writeCopyRect(const Rect& r, int srcX, int srcY);
+      // needFakeUpdate() returns true when an immediate update is needed in
+      // order to flush out pseudo-rectangles to the client.
+      bool needFakeUpdate();
 
-    // Encoders should call these to mark the start and stop of individual
-    // rects.
-    void startRect(const Rect& r, int enc);
-    void endRect();
+      // needNoDataUpdate() returns true when an update without any
+      // framebuffer changes need to be sent (using writeNoDataUpdate()).
+      // Commonly this is an update that modifies the size of the framebuffer
+      // or the screen layout.
+      bool needNoDataUpdate();
+
+      // writeNoDataUpdate() write a framebuffer update containing only
+      // pseudo-rectangles.
+      void writeNoDataUpdate();
+
+      // writeFramebufferUpdateStart() initiates an update which you can fill
+      // in using writeCopyRect() and encoders. Finishing the update by calling
+      // writeFramebufferUpdateEnd().
+      void writeFramebufferUpdateStart(int nRects);
+      void writeFramebufferUpdateEnd();
+
+      // There is no explicit encoder for CopyRect rects.
+      void writeCopyRect(const Rect &r, int srcX, int srcY);
+
+      // Encoders should call these to mark the start and stop of individual
+      // rects.
+      void startRect(const Rect &r, int enc);
+      void endRect();
+
+      void writeWebRTCSignal(rdr::U8 kind, rdr::U8 screenId, const char *payload, size_t len);
+      void writeWebRTCIceServers(const char *urls, size_t len);
+      void writeWebRTCOffer(rdr::U8 screenId, const char *sdp, size_t len);
+      void writeWebRTCIceCandidate(rdr::U8 screenId, const char *jsonCandidate, size_t len);
+      void writeWebRTCFallback(rdr::U8 screenId, const char *reason, size_t len);
+      void writeWebRTCClose(rdr::U8 screenId, const char *reason, size_t len);
+
+      void writeSubscribeUnixRelay(const bool success, const char *msg);
+      void writeUnixRelay(const char *name, const rdr::U8 *buf, const unsigned len);
+      void writeVideoEncoders(const std::vector<int32_t> &encoders);
+
+      void writeUserJoinedSession(const std::string &username);
+      void writeUserLeftSession(const std::string &username);
+      void writeDisconnectNotify(bool graceful, const char *reason);
+      void writeForceGameMode();
+      void writeLatencyMeasurementResponse(uint32_t measurementId);
+      void writeTouchEventsSupported();
+
+      void writeTextInputFocus(bool focused, bool tapped, uint32_t touchId, const Rect &caret, const Rect &field);
+
+      void writeTextInputFields(const std::vector<Rect> &fields);
 
   protected:
     void startMsg(int type);
@@ -138,13 +167,22 @@ namespace rfb {
     void writeSetCursorWithAlphaRect(int width, int height,
                                      int hotspotX, int hotspotY,
                                      const rdr::U8* data);
+    void writeSetVMwareCursorRect(int width, int height,
+                                  int hotspotX, int hotspotY,
+                                  const rdr::U8* data);
+    void writeSetVMwareCursorPositionRect(int hotspotX, int hotspotY);
     void writeLEDStateRect(rdr::U8 state);
     void writeQEMUKeyEventRect();
 
     ConnParams* cp;
     rdr::OutStream* os;
+    rdr::OutStream *imageOs;
+    rdr::OutStream *rectOs() const {
+        return (cp->supportsImageChannel && imageOs) ? imageOs : os;
+    }
 
     int nRectsInUpdate;
+    int dataRectsInUpdate;
     int nRectsInHeader;
 
     bool needSetDesktopSize;
@@ -153,6 +191,8 @@ namespace rfb {
     bool needSetCursor;
     bool needSetXCursor;
     bool needSetCursorWithAlpha;
+    bool needSetVMWareCursor;
+    bool needCursorPos;
     bool needLEDState;
     bool needQEMUKeyEvent;
 

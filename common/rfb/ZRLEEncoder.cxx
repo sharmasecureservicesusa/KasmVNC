@@ -31,7 +31,7 @@ IntParameter zlibLevel("ZlibLevel","Zlib compression level",-1);
 
 ZRLEEncoder::ZRLEEncoder(SConnection* conn)
   : Encoder(conn, encodingZRLE, EncoderPlain, 127),
-  zos(0,0,zlibLevel), mos(129*1024)
+  zos(0,zlibLevel), mos(129*1024)
 {
   zos.setUnderlying(&mos);
 }
@@ -41,7 +41,7 @@ ZRLEEncoder::~ZRLEEncoder()
   zos.setUnderlying(NULL);
 }
 
-bool ZRLEEncoder::isSupported()
+bool ZRLEEncoder::isSupported() const
 {
   return conn->cp.supportsEncoding(encodingZRLE);
 }

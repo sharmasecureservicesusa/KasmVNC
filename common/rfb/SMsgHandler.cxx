@@ -27,10 +27,6 @@ SMsgHandler::SMsgHandler()
   cp.setSHandler(this);
 }
 
-SMsgHandler::~SMsgHandler()
-{
-}
-
 void SMsgHandler::clientInit(bool shared)
 {
 }
@@ -43,12 +39,14 @@ void SMsgHandler::setPixelFormat(const PixelFormat& pf)
 void SMsgHandler::setEncodings(int nEncodings, const rdr::S32* encodings)
 {
   bool firstFence, firstContinuousUpdates, firstLEDState,
-       firstQEMUKeyEvent;
+       firstQEMUKeyEvent, firstDirectMouse;
 
   firstFence = !cp.supportsFence;
   firstContinuousUpdates = !cp.supportsContinuousUpdates;
   firstLEDState = !cp.supportsLEDState;
   firstQEMUKeyEvent = !cp.supportsQEMUKeyEvent;
+  firstDirectMouse = !cp.supportsDirectMouse;
+  const bool firstTouchEvents = !cp.supportsTouchEvents;
 
   cp.setEncodings(nEncodings, encodings);
 
@@ -62,6 +60,29 @@ void SMsgHandler::setEncodings(int nEncodings, const rdr::S32* encodings)
     supportsLEDState();
   if (cp.supportsQEMUKeyEvent && firstQEMUKeyEvent)
     supportsQEMUKeyEvent();
+  if (cp.supportsDirectMouse && firstDirectMouse)
+    supportsDirectMouse();
+  if (cp.supportsTouchEvents && firstTouchEvents)
+      supportsTouchEvents();
+}
+
+void SMsgHandler::supportsDirectMouse()
+{
+}
+
+void SMsgHandler::supportsTouchEvents() {}
+
+void SMsgHandler::handleClipboardAnnounceBinary(const unsigned, const char mimes[][32])
+{
+}
+
+void SMsgHandler::clearBinaryClipboard()
+{
+}
+
+void SMsgHandler::addBinaryClipboard(const char mime[], const rdr::U8 *data,
+                                     const rdr::U32 len, const rdr::U32 id)
+{
 }
 
 void SMsgHandler::supportsLocalCursor()
@@ -92,3 +113,6 @@ void SMsgHandler::setDesktopSize(int fb_width, int fb_height,
   cp.screenLayout = layout;
 }
 
+void SMsgHandler::keepAlive()
+{
+}

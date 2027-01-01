@@ -20,7 +20,6 @@
 #include <string.h>
 #include <rfb/Exception.h>
 #include <rfb/Security.h>
-#include <rfb/msgTypes.h>
 #include <rfb/fenceTypes.h>
 #include <rfb/SMsgReader.h>
 #include <rfb/SMsgWriter.h>
@@ -48,18 +47,24 @@ const SConnection::AccessRights SConnection::AccessNoQuery        = 0x0400;
 const SConnection::AccessRights SConnection::AccessFull           = 0xffff;
 
 
-SConnection::SConnection()
-  : readyForSetColourMapEntries(false),
-    is(0), os(0), reader_(0), writer_(0),
-    ssecurity(0), state_(RFBSTATE_UNINITIALISED),
-    preferredEncoding(encodingRaw)
-{
-  defaultMajorVersion = 3;
-  defaultMinorVersion = 8;
-  if (rfb::Server::protocol3_3)
-    defaultMinorVersion = 3;
+SConnection::SConnection() :
+    readyForSetColourMapEntries(false),
+    is(0),
+    os(0),
+    imageStream(new network::ImageChannelStream),
+    reader_(0),
+    writer_(0),
+    ssecurity(0),
+    state_(RFBSTATE_UNINITIALISED),
+    preferredEncoding(encodingRaw),
+    clientClipboard(NULL),
+    hasLocalClipboard(false) {
+    defaultMajorVersion = 3;
+    defaultMinorVersion = 8;
+    if (rfb::Server::protocol3_3)
+        defaultMinorVersion = 3;
 
-  cp.setVersion(defaultMajorVersion, defaultMinorVersion);
+    cp.setVersion(defaultMajorVersion, defaultMinorVersion);
 }
 
 SConnection::~SConnection()
@@ -69,6 +74,8 @@ SConnection::~SConnection()
   reader_ = 0;
   delete writer_;
   writer_ = 0;
+  delete imageStream;
+  strFree(clientClipboard);
 }
 
 void SConnection::setStreams(rdr::InStream* is_, rdr::OutStream* os_)
@@ -83,17 +90,21 @@ void SConnection::initialiseProtocol()
   state_ = RFBSTATE_PROTOCOL_VERSION;
 }
 
-void SConnection::processMsg()
+bool SConnection::processMsg()
 {
   switch (state_) {
-  case RFBSTATE_PROTOCOL_VERSION: processVersionMsg();      break;
-  case RFBSTATE_SECURITY_TYPE:    processSecurityTypeMsg(); break;
-  case RFBSTATE_SECURITY:         processSecurityMsg();     break;
-  case RFBSTATE_INITIALISATION:   processInitMsg();         break;
-  case RFBSTATE_NORMAL:           reader_->readMsg();       break;
+  case RFBSTATE_PROTOCOL_VERSION: return processVersionMsg();
+  case RFBSTATE_SECURITY_TYPE:    return processSecurityTypeMsg();
+  case RFBSTATE_SECURITY:         return processSecurityMsg();
+  case RFBSTATE_INITIALISATION:   return processInitMsg();
+  case RFBSTATE_NORMAL:           return reader_->readMsg();
   case RFBSTATE_QUERYING:
+    if (!is->hasData(1))
+      return false;
     throw Exception("SConnection::processMsg: bogus data from client while "
                     "querying");
+  case RFBSTATE_CLOSING:
+    return false;
   case RFBSTATE_UNINITIALISED:
     throw Exception("SConnection::processMsg: not initialised yet?");
   default:
@@ -101,7 +112,7 @@ void SConnection::processMsg()
   }
 }
 
-void SConnection::processVersionMsg()
+bool SConnection::processVersionMsg()
 {
   vlog.debug("reading protocol version");
   bool done;
@@ -109,7 +120,7 @@ void SConnection::processVersionMsg()
     state_ = RFBSTATE_INVALID;
     throw Exception("reading version failed: not an RFB client?");
   }
-  if (!done) return;
+  if (!done) return false;
 
   vlog.info("Client needs protocol version %d.%d",
             cp.majorVersion, cp.minorVersion);
@@ -144,7 +155,7 @@ void SConnection::processVersionMsg()
 
     // cope with legacy 3.3 client only if "no authentication" or "vnc
     // authentication" is supported.
-    for (i=secTypes.begin(); i!=secTypes.end(); i++) {
+    for (i=secTypes.begin(); i!=secTypes.end(); ++i) {
       if (*i == secTypeNone || *i == secTypeVncAuth) break;
     }
     if (i == secTypes.end()) {
@@ -156,8 +167,7 @@ void SConnection::processVersionMsg()
     if (*i == secTypeNone) os->flush();
     state_ = RFBSTATE_SECURITY;
     ssecurity = security.GetSSecurity(*i);
-    processSecurityMsg();
-    return;
+    return true;
   }
 
   // list supported security types for >=3.7 clients
@@ -166,19 +176,27 @@ void SConnection::processVersionMsg()
     throwConnFailedException("No supported security types");
 
   os->writeU8(secTypes.size());
-  for (i=secTypes.begin(); i!=secTypes.end(); i++)
+  for (i=secTypes.begin(); i!=secTypes.end(); ++i)
     os->writeU8(*i);
   os->flush();
   state_ = RFBSTATE_SECURITY_TYPE;
+
+  return true;
 }
 
 
-void SConnection::processSecurityTypeMsg()
+bool SConnection::processSecurityTypeMsg()
 {
   vlog.debug("processing security type message");
+
+  if (!is->hasData(1))
+    return false;
+
   int secType = is->readU8();
 
   processSecurityType(secType);
+
+  return true;
 }
 
 void SConnection::processSecurityType(int secType)
@@ -188,7 +206,7 @@ void SConnection::processSecurityType(int secType)
   std::list<rdr::U8>::iterator i;
 
   secTypes = security.GetEnabledSecTypes();
-  for (i=secTypes.begin(); i!=secTypes.end(); i++)
+  for (i=secTypes.begin(); i!=secTypes.end(); ++i)
     if (*i == secType) break;
   if (i == secTypes.end())
     throw Exception("Requested security type not available");
@@ -202,20 +220,14 @@ void SConnection::processSecurityType(int secType)
   } catch (rdr::Exception& e) {
     throwConnFailedException("%s", e.str());
   }
-
-  processSecurityMsg();
 }
 
-void SConnection::processSecurityMsg()
+bool SConnection::processSecurityMsg()
 {
   vlog.debug("processing security message");
   try {
-    bool done = ssecurity->processMsg(this);
-    if (done) {
-      state_ = RFBSTATE_QUERYING;
-      setAccessRights(ssecurity->getAccessRights());
-      queryConnection(ssecurity->getUserName());
-    }
+    if (!ssecurity->processMsg(this))
+      return false;
   } catch (AuthFailureException& e) {
     vlog.error("AuthFailureException: %s", e.str());
     os->writeU32(secResultFailed);
@@ -224,12 +236,24 @@ void SConnection::processSecurityMsg()
     os->flush();
     throw;
   }
+
+  state_ = RFBSTATE_QUERYING;
+  //setAccessRights(ssecurity->getAccessRights());
+  queryConnection(ssecurity->getUserName());
+
+  // If the connection got approved right away then we can continue
+  if (state_ == RFBSTATE_INITIALISATION)
+    return true;
+
+  // Otherwise we need to wait for the result
+  // (or give up if if was rejected)
+  return false;
 }
 
-void SConnection::processInitMsg()
+bool SConnection::processInitMsg()
 {
   vlog.debug("reading client initialisation");
-  reader_->readClientInit();
+  return reader_->readClientInit();
 }
 
 void SConnection::throwConnFailedException(const char* format, ...)
@@ -268,20 +292,38 @@ void SConnection::writeConnFailedFromScratch(const char* msg,
   os->flush();
 }
 
-void SConnection::setEncodings(int nEncodings, const rdr::S32* encodings)
-{
-  int i;
-
-  preferredEncoding = encodingRaw;
-  for (i = 0;i < nEncodings;i++) {
-    if (EncodeManager::supported(encodings[i])) {
-      preferredEncoding = encodings[i];
-      break;
+void SConnection::setEncodings(int nEncodings, const rdr::S32 *encodings) {
+    preferredEncoding = encodingRaw;
+    for (int i = 0; i < nEncodings; i++) {
+        if (EncodeManager::supported(encodings[i])) {
+            preferredEncoding = encodings[i];
+            break;
+        }
     }
-  }
 
-  SMsgHandler::setEncodings(nEncodings, encodings);
+    SMsgHandler::setEncodings(nEncodings, encodings);
 }
+
+void SConnection::clearBinaryClipboard()
+{
+  binaryClipboard.clear();
+}
+
+void SConnection::addBinaryClipboard(const char mime[], const rdr::U8 *data,
+                                     const rdr::U32 len, const rdr::U32 id)
+{
+  binaryClipboard_t bin;
+  strncpy(bin.mime, mime, sizeof(bin.mime));
+  bin.mime[sizeof(bin.mime) - 1] = '\0';
+
+  bin.data.resize(len);
+  memcpy(&bin.data[0], data, len);
+
+  bin.id = id;
+
+  binaryClipboard.push_back(bin);
+}
+
 
 void SConnection::supportsQEMUKeyEvent()
 {
@@ -324,7 +366,7 @@ void SConnection::approveConnection(bool accept, const char* reason)
   if (accept) {
     state_ = RFBSTATE_INITIALISATION;
     reader_ = new SMsgReader(this, is);
-    writer_ = new SMsgWriter(&cp, os);
+    writer_ = new SMsgWriter(&cp, os, imageStream);
     authSuccess();
   } else {
     state_ = RFBSTATE_INVALID;
@@ -375,12 +417,20 @@ void SConnection::enableContinuousUpdates(bool enable,
 {
 }
 
+void SConnection::handleClipboardAnnounce(bool available)
+{
+}
+
+void SConnection::announceClipboard(bool available)
+{
+  hasLocalClipboard = available;
+}
+
 void SConnection::writeFakeColourMap(void)
 {
-  int i;
   rdr::U16 red[256], green[256], blue[256];
 
-  for (i = 0;i < 256;i++)
+  for (int i = 0;i < 256;i++)
     cp.pf().rgbFromPixel(i, &red[i], &green[i], &blue[i]);
 
   writer()->writeSetColourMapEntries(0, 256, red, green, blue);

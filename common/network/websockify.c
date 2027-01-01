@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
 #include "websocket.h"
 
 /*
@@ -42,11 +44,11 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
     int maxfd, client = ws_ctx->sockfd;
     unsigned int opcode, left, ret;
     unsigned int tout_start, tout_end, cout_start, cout_end;
-    unsigned int tin_start, tin_end;
+    unsigned int tin_end;
     ssize_t len, bytes;
 
     tout_start = tout_end = cout_start = cout_end =
-    tin_start = tin_end = 0;
+    tin_end = 0;
     maxfd = client > target ? client+1 : target+1;
 
     while (1) {
@@ -141,13 +143,8 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
                 break;
             }
             cout_start = 0;
-            if (ws_ctx->hybi) {
-                cout_end = encode_hybi(ws_ctx->cin_buf, bytes,
-                                   ws_ctx->cout_buf, BUFSIZE, ws_ctx->opcode);
-            } else {
-                cout_end = encode_hixie(ws_ctx->cin_buf, bytes,
-                                    ws_ctx->cout_buf, BUFSIZE);
-            }
+            cout_end = encode_hybi(ws_ctx->cin_buf, bytes, ws_ctx->cout_buf, BUFSIZE, ws_ctx->opcode);
+
             /*
             printf("encoded: ");
             for (i=0; i< cout_end; i++) {
@@ -163,7 +160,7 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
         }
 
         if (FD_ISSET(client, &rlist)) {
-            bytes = ws_recv(ws_ctx, ws_ctx->tin_buf + tin_end, BUFSIZE-1);
+            bytes = ws_recv(ws_ctx, ws_ctx->tin_buf + tin_end, BUFSIZE-1-tin_end);
             if (pipe_error) { break; }
             if (bytes <= 0) {
                 handler_emsg("client closed connection\n");
@@ -177,17 +174,7 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
             }
             printf("\n");
             */
-            if (ws_ctx->hybi) {
-                len = decode_hybi(ws_ctx->tin_buf + tin_start,
-                                  tin_end-tin_start,
-                                  ws_ctx->tout_buf, BUFSIZE-1,
-                                  &opcode, &left);
-            } else {
-                len = decode_hixie(ws_ctx->tin_buf + tin_start,
-                                   tin_end-tin_start,
-                                   ws_ctx->tout_buf, BUFSIZE-1,
-                                   &opcode, &left);
-            }
+            len = decode_hybi(ws_ctx->tin_buf, tin_end, ws_ctx->tout_buf, BUFSIZE-1, &opcode, &left);
 
             if (opcode == 8) {
                 handler_msg("client sent orderly close frame\n");
@@ -206,10 +193,13 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
                 break;
             }
             if (left) {
-                tin_start = tin_end - left;
-                //printf("partial frame from client");
+                const unsigned tin_start = tin_end - left;
+                //handler_emsg("partial frame from client, %u left, start %u end %u, lens %lu %lu\n",
+                //             left, tin_start, tin_end, bytes, len);
+                memmove(ws_ctx->tin_buf, ws_ctx->tin_buf + tin_start, left);
+                tin_end = left;
             } else {
-                tin_start = 0;
+                //handler_emsg("handled %lu/%lu bytes\n", bytes, len);
                 tin_end = 0;
             }
 
@@ -222,26 +212,50 @@ static void do_proxy(ws_ctx_t *ws_ctx, int target) {
 
 void proxy_handler(ws_ctx_t *ws_ctx) {
 
+    char sockname[32];
+    sprintf(sockname, ".KasmVNCSock%u", getpid());
+
     struct sockaddr_un addr;
     addr.sun_family = AF_UNIX;
-    strcpy(addr.sun_path, ".KasmVNCSock");
+    strcpy(addr.sun_path, sockname);
     addr.sun_path[0] = '\0';
 
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+
     struct sockaddr_un myaddr;
+    memset(&myaddr, 0, sizeof(myaddr));
     myaddr.sun_family = AF_UNIX;
-    sprintf(myaddr.sun_path, ".%s@%s", ws_ctx->user, ws_ctx->ip);
+    const int name_len = snprintf(myaddr.sun_path, sizeof(myaddr.sun_path), ".%s@%s_%lu.%lu", ws_ctx->user, ws_ctx->ip,
+                                  tv.tv_sec, tv.tv_usec);
+    if (name_len < 0 || name_len >= sizeof(myaddr.sun_path)) {
+        wserr("username + client address too long for internal socket name (%d >= %zu), dropping connection\n", name_len, sizeof(myaddr.sun_path));
+
+        return;
+    }
     myaddr.sun_path[0] = '\0';
 
     int tsock = socket(AF_UNIX, SOCK_STREAM, 0);
-    bind(tsock, (struct sockaddr *) &myaddr, sizeof(struct sockaddr_un));
+    if (tsock == -1) {
+        wserr("socket() failed: %s\n", strerror(errno));
+
+        return;
+    }
+
+    int res = bind(tsock, (struct sockaddr *) &myaddr, sizeof(struct sockaddr_un));
+    if (res) {
+        wserr("bind() failed: %s\n", strerror(errno));
+        close(tsock);
+
+        return;
+    }
 
     handler_msg("connecting to VNC target\n");
 
-    if (connect(tsock, (struct sockaddr *) &addr,
-        sizeof(sa_family_t) + sizeof(".KasmVNCSock")) < 0) {
+    if (connect(tsock, (struct sockaddr *) &addr, sizeof(sa_family_t) + strlen(sockname)) < 0) {
+        wserr("Could not connect to target: %s\n", strerror(errno));
+        close(tsock);
 
-        handler_emsg("Could not connect to target: %s\n",
-                     strerror(errno));
         return;
     }
 

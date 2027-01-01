@@ -32,6 +32,7 @@ from the X Consortium.
 #include <dix-config.h>
 #endif
 
+#include "vncAtSpi.h"
 #include "vncExtInit.h"
 #include "RFBGlue.h"
 #include "XorgGlue.h"
@@ -61,8 +62,11 @@ from the X Consortium.
 #include "input.h"
 #include "mipointer.h"
 #include "micmap.h"
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <errno.h>
 #ifndef WIN32
 #include <sys/param.h>
@@ -72,6 +76,12 @@ from the X Consortium.
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #endif /* HAS_SHM */
+#ifdef MITSHM
+#include "shmint.h"
+#endif
+#ifdef HAVE_XSHMFENCE
+#include <misyncshm.h>
+#endif
 #include "dix.h"
 #include "os.h"
 #include "miline.h"
@@ -85,10 +95,9 @@ from the X Consortium.
 #undef VENDOR_RELEASE
 #undef VENDOR_STRING
 #include "version-config.h"
-#include "site.h"
 
-#define XVNCVERSION "KasmVNC 0.9"
-#define XVNCCOPYRIGHT ("Copyright (C) 1999-2018 KasmVNC Team and many others (see README.me)\n" \
+#define XVNCVERSION "KasmVNC 1.5.1"
+#define XVNCCOPYRIGHT ("Copyright (C) 1999-2026 KasmVNC Team and many others (see README.me)\n" \
                        "See http://kasmweb.com for information on KasmVNC.\n")
 
 #define VFB_DEFAULT_WIDTH  1024
@@ -149,19 +158,132 @@ typedef enum { NORMAL_MEMORY_FB, SHARED_MEMORY_FB } fbMemType;
 static fbMemType fbmemtype = NORMAL_MEMORY_FB;
 static int lastScreen = -1;
 static Bool Render = TRUE;
+static Bool hw3d = FALSE;
+const char *driNode = NULL;
 
 static Bool displaySpecified = FALSE;
 static char displayNumStr[16];
 
-static int vncVerbose = DEFAULT_LOG_VERBOSITY;
+static int vncVerbose = 0;
 
+int unixrelays[MAX_UNIX_RELAYS];
+char unixrelaynames[MAX_UNIX_RELAYS][MAX_UNIX_RELAY_NAME_LEN];
+struct sockaddr_un unixrelayclients[MAX_UNIX_RELAYS];
+
+static unsigned addrelay(const char * const arg)
+{
+    const char *ptr = strchr(arg, ':');
+    if (!ptr) {
+        ErrorF("Invalid unixrelay\n");
+        return 1;
+    }
+
+    const unsigned namelen = ptr - arg;
+    if (namelen >= MAX_UNIX_RELAY_NAME_LEN) {
+        ErrorF("Unix relay name too long\n");
+        return 1;
+    }
+
+    unsigned i;
+    unsigned char found = 0;
+    for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+        if (unixrelays[i] == -1) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        ErrorF("Too many unix relays\n");
+        return 1;
+    }
+
+    memcpy(unixrelaynames[i], arg, namelen);
+    unixrelaynames[i][namelen] = '\0';
+
+    unixrelays[i] = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (unixrelays[i] < 0) {
+        ErrorF("Failed to create unix sock\n");
+        return 1;
+    }
+
+    ptr++;
+    struct sockaddr_un sa;
+    if (strlen(ptr) >= sizeof(sa.sun_path)) {
+        ErrorF("Unix relay path too long\n");
+        return 1;
+    }
+
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, ptr);
+
+    // SO_REUSEADDR doesn't exist for unix sockets, if the socket exists
+    // (from our previous run), we need to delete it first. Check it's a
+    // socket so we don't delete wrong files
+    struct stat st;
+    if (stat(ptr, &st) == 0) {
+        if (S_ISSOCK(st.st_mode))
+            unlink(ptr);
+    }
+
+    if (bind(unixrelays[i], (struct sockaddr *) &sa, sizeof(struct sockaddr_un))) {
+        ErrorF("Failed to bind unix sock\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+char *extra_headers = NULL;
+unsigned extra_headers_len = 0;
+
+static unsigned
+add_extra_headers(const char * const arg)
+{
+    const char *sep = strchr(arg, '=');
+    if (!sep)
+        return 0;
+
+    const unsigned len = strlen(arg);
+    const unsigned keylen = sep - arg;
+    const unsigned valuelen = len - keylen - 1;
+
+    if (keylen == 0 || valuelen == 0)
+        return 0;
+
+    char *new_headers = realloc(extra_headers, extra_headers_len + 4 + len);
+    if (!new_headers)
+        return 0;
+    extra_headers = new_headers;
+    extra_headers[extra_headers_len] = '\0';
+
+    char tmp[len + 3];
+    memcpy(tmp, arg, keylen);
+    tmp[keylen] = ':';
+    tmp[keylen + 1] = ' ';
+    memcpy(&tmp[keylen + 2], sep + 1, valuelen);
+    tmp[len + 1] = '\r';
+    tmp[len + 2] = '\n';
+
+    memcpy(&extra_headers[extra_headers_len], tmp, len + 3);
+    extra_headers_len += len + 3;
+    extra_headers[extra_headers_len] = '\0';
+
+    return 1;
+}
 
 static void
 vncPrintBanner(void)
 {
-    ErrorF("\nXvnc %s - built %s\n%s", XVNCVERSION, buildtime, XVNCCOPYRIGHT);
+    ErrorF("\nXvnc %s%s - built %s\n%s", XVNCVERSION,
+           sizeof(XVNCEXTRAVERSION) > 2 ? XVNCEXTRAVERSION : "",
+           buildtime, XVNCCOPYRIGHT);
+    // VENDOR_STRING was removed in 21
+    #ifdef VENDOR_STRING
     ErrorF("Underlying X server release %d, %s\n\n", VENDOR_RELEASE,
            VENDOR_STRING);
+    #else
+    ErrorF("Underlying X server release %d\n\n", VENDOR_RELEASE);
+    #endif
 }
 
 static void
@@ -231,6 +353,8 @@ void ddxGiveUp(enum ExitCode error)
 #endif
 {
     int i;
+
+    vncAtSpiShutdown();
 
     /* clean up the framebuffers */
     for (i = 0; i < vfbNumScreens; i++)
@@ -305,6 +429,8 @@ void ddxUseMsg(void)
     ErrorF("+/-render		   turn on/off RENDER extension support"
 	   "(default on)\n");
 #endif
+    ErrorF("-hw3d                  enable hardware 3d acceleration\n");
+    ErrorF("-drinode path          use another card than /dev/dri/renderD128\n");
     ErrorF("-linebias n            adjust thin line pixelization\n");
     ErrorF("-blackpixel n          pixel value for black\n");
     ErrorF("-whitepixel n          pixel value for white\n");
@@ -317,7 +443,9 @@ void ddxUseMsg(void)
     ErrorF("-depth D               set screen 0's depth\n");
     ErrorF("-pixelformat fmt       set pixel format (rgbNNN or bgrNNN)\n");
     ErrorF("-inetd                 has been launched from inetd\n");
+    ErrorF("-http-header name=val  append this header to all HTTP responses\n");
     ErrorF("-noclipboard           disable clipboard settings modification via vncconfig utility\n");
+    ErrorF("-unixrelay name:path   create a local named unix relay socket\n");
     ErrorF("-verbose [n]           verbose startup messages\n");
     ErrorF("-quiet                 minimal startup messages\n");
     ErrorF("-version               show the server version\n");
@@ -370,6 +498,13 @@ ddxProcessArgument(int argc, char *argv[], int i)
 
         vfbInitializeDefaultScreens();
 	vfbInitializePixmapDepths();
+
+	unsigned r;
+	for (r = 0; r < MAX_UNIX_RELAYS; r++) {
+	    unixrelays[r] = -1;
+	    unixrelaynames[r][0] = '\0';
+	}
+
 	firstTime = FALSE;
 	vncInitRFB();
     }
@@ -434,6 +569,23 @@ ddxProcessArgument(int argc, char *argv[], int i)
     {
 	Render = FALSE;
 	return 1;
+    }
+
+    if (strcmp (argv[i], "-hw3d") == 0)
+    {
+	hw3d = TRUE;
+	return 1;
+    }
+
+    if (strcmp (argv[i], "-drinode") == 0)
+    {
+        fail_unless_args(argc, i, 1);
+        ++i;
+        driNode = argv[i];
+        if (!vncSetParam("drinode", driNode))
+            ErrorF("Could not set drinode %s\n", driNode);
+
+        return 2;
     }
 
     if (strcmp (argv[i], "-blackpixel") == 0)	/* -blackpixel n */
@@ -528,6 +680,17 @@ ddxProcessArgument(int argc, char *argv[], int i)
 	return 2;
     }
 
+    if (strcmp(argv[i], "-http-header") == 0)
+    {
+        fail_unless_args(argc, i, 1);
+        ++i;
+        if (!add_extra_headers(argv[i])) {
+            ErrorF("Invalid argument\n");
+            return 0;
+        }
+        return 2;
+    }
+
     if (strcmp(argv[i], "-pixelformat") == 0)
     {
 	char rgbbgr[4];
@@ -609,6 +772,16 @@ ddxProcessArgument(int argc, char *argv[], int i)
     if (strcmp(argv[i], "-noclipboard") == 0) {
 	vncNoClipboard = 1;
 	return 1;
+    }
+
+    if (strcasecmp(argv[i], "-unixrelay") == 0)
+    {
+	fail_unless_args(argc, i, 1);
+	++i;
+
+        if (addrelay(argv[i]))
+	    return 0;
+	return 2;
     }
 
     if (!strcmp(argv[i], "-verbose")) {
@@ -715,7 +888,6 @@ vfbInstallColormap(ColormapPtr pmap)
     if (pmap != oldpmap)
     {
 	int entries;
-	VisualPtr pVisual;
 	Pixel *     ppix;
 	xrgb *      prgb;
 	xColorItem *defs;
@@ -732,7 +904,7 @@ vfbInstallColormap(ColormapPtr pmap)
 	WalkTree(pmap->pScreen, TellGainedMap, (char *)&pmap->mid);
 
 	entries = pmap->pVisual->ColormapEntries;
-	pVisual = pmap->pVisual;
+	VisualPtr pVisual = pmap->pVisual;
 
 	ppix = (Pixel *)calloc(entries, sizeof(Pixel));
 	prgb = (xrgb *)calloc(entries, sizeof(xrgb));
@@ -1255,6 +1427,8 @@ static Bool vncRandRScreenSetSize(ScreenPtr pScreen,
             ErrorF("Warning: Unable to crop CRTC to new screen dimensions");
     }
 
+    update_desktop_dimensions();
+
     return TRUE;
 }
 
@@ -1418,7 +1592,7 @@ int vncRandRCreateScreenOutputs(int scrIdx, int extraOutputs)
 
 /* Creating and modifying modes, used by XserverDesktop and init here */
 
-int vncRandRCanCreateModes()
+int vncRandRCanCreateModes(void)
 {
     return 1;
 }
@@ -1627,6 +1801,15 @@ vfbScreenInit(ScreenPtr pScreen, int argc, char **argv)
 	ret = fbPictureInit (pScreen, 0, 0);
 #endif
 
+#ifdef MITSHM
+    ShmRegisterFbFuncs(pScreen);
+#endif
+
+#ifdef HAVE_XSHMFENCE
+    if (!miSyncShmScreenInit(pScreen))
+        return FALSE;
+#endif
+
     if (!ret) return FALSE;
 
 #if XORG < 110
@@ -1726,8 +1909,8 @@ static void vfbClientStateChange(CallbackListPtr *a, void *b, void *c) {
         dispatchException &= ~DE_RESET;
     }
 }
- 
-#if XORG >= 113
+
+#if XORG >= 113 && XORG < 120
 #ifdef GLXEXT
 extern void GlxExtensionInit(void);
 
@@ -1737,6 +1920,10 @@ static ExtensionModule glxExt = {
     &noGlxExtension
 };
 #endif
+#endif
+
+#ifdef DRI3
+extern void xvnc_init_dri3(void);
 #endif
 
 void
@@ -1814,6 +2001,16 @@ InitOutput(ScreenInfo *scrInfo, int argc, char **argv)
 
     if (!AddCallback(&ClientStateCallback, vfbClientStateChange, 0)) {
 	FatalError("AddCallback failed\n");
+    }
+
+    if (hw3d) {
+#ifdef DRI3
+        xvnc_init_dri3();
+#else
+        FatalError("DRI3 disabled at compile time\n");
+#endif
+    } else {
+        driNode = NULL;
     }
 } /* end InitOutput */
 

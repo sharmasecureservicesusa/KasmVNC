@@ -35,6 +35,12 @@
 #include "regionstr.h"
 #include "dixfontstr.h"
 #include "colormapst.h"
+
+#ifdef DAMAGE
+#include "damage.h"
+#include "damagestr.h"
+#endif
+
 #ifdef RENDER
 #include "picturestr.h"
 #endif
@@ -65,6 +71,9 @@ typedef struct _vncHooksScreenRec {
   RestoreAreasProcPtr          RestoreAreas;
 #endif
   DisplayCursorProcPtr         DisplayCursor;
+#if XORG >= 119
+  CursorWarpedToProcPtr        CursorWarpedTo;
+#endif
   ScreenBlockHandlerProcPtr    BlockHandler;
 #ifdef RENDER
   CompositeProcPtr             Composite;
@@ -76,6 +85,10 @@ typedef struct _vncHooksScreenRec {
   TriStripProcPtr              TriStrip;
   TriFanProcPtr                TriFan;
 #endif
+#endif
+
+#ifdef DAMAGE
+    DamagePtr                  Damage;
 #endif
   RRSetConfigProcPtr           rrSetConfig;
   RRScreenSetSizeProcPtr       rrScreenSetSize;
@@ -137,6 +150,12 @@ static RegionPtr vncHooksRestoreAreas(WindowPtr pWin, RegionPtr prgnExposed);
 #endif
 static Bool vncHooksDisplayCursor(DeviceIntPtr pDev,
                                   ScreenPtr pScreen, CursorPtr cursor);
+#if XORG >= 119
+static void vncHooksCursorWarpedTo(DeviceIntPtr pDev,
+                                   ScreenPtr pScreen_, ClientPtr pClient,
+                                   WindowPtr pWindow, SpritePtr pSprite,
+                                   int x, int y);
+#endif
 #if XORG <= 112
 static void vncHooksBlockHandler(int i, pointer blockData, pointer pTimeout,
                                  pointer pReadmask);
@@ -256,7 +275,10 @@ static GCOps vncHooksGCOps = {
   vncHooksImageGlyphBlt, vncHooksPolyGlyphBlt, vncHooksPushPixels
 };
 
-
+#ifdef DAMAGE
+static void vncHooksDamageReport(DamagePtr pDamage, RegionPtr pRegion, void *closure);
+static void vncHooksDamageDestroy(DamagePtr pDamage, void *closure);
+#endif
 
 /////////////////////////////////////////////////////////////////////////////
 // vncHooksInit() is called at initialisation time and every time the server
@@ -308,6 +330,41 @@ int vncHooksInit(int scrIdx)
 
   vncHooksScreen->ignoreHooks = 0;
 
+#ifdef DAMAGE1
+    // Create damage object to track screen changes
+    vncHooksScreen->Damage = DamageCreate(vncHooksDamageReport,
+                                          vncHooksDamageDestroy,
+                                          DamageReportNonEmpty,
+                                          FALSE,
+                                          pScreen,
+                                          pScreen);
+
+    if (vncHooksScreen->Damage) {
+/*
+        *    PixmapPtr pPixmap = pScreen->GetScreenPixmap(pScreen);
+
+            if (pPixmap) {
+              // Register damage tracking for the screen pixmap (not root window)
+              DamageRegister(&pPixmap->drawable, vncHooksScreen->damage);
+
+              // Report damage after operations complete, not during
+              DamageSetReportAfterOp(vncHooksScreen->damage, TRUE);
+
+              vncHooksScreen->damageEnabled = TRUE;
+ */
+
+        // Register damage tracking for the root window
+        DamageRegister(&pScreen->root->drawable, vncHooksScreen->Damage);
+        DamageSetReportAfterOp(vncHooksScreen->Damage, TRUE);
+
+        ErrorF("VNC: XDamage extension enabled for screen %d\n", scrIdx);
+    } else {
+        DamageDestroy(vncHooksScreen->Damage);
+        vncHooksScreen->Damage = NULL;
+        ErrorF("VNC: Failed to create damage object, falling back to hooks\n");
+    }
+#endif
+
   wrap(vncHooksScreen, pScreen, CloseScreen, vncHooksCloseScreen);
   wrap(vncHooksScreen, pScreen, CreateGC, vncHooksCreateGC);
   wrap(vncHooksScreen, pScreen, CopyWindow, vncHooksCopyWindow);
@@ -316,6 +373,9 @@ int vncHooksInit(int scrIdx)
   wrap(vncHooksScreen, pScreen, RestoreAreas, vncHooksRestoreAreas);
 #endif
   wrap(vncHooksScreen, pScreen, DisplayCursor, vncHooksDisplayCursor);
+#if XORG >= 119
+  wrap(vncHooksScreen, pScreen, CursorWarpedTo, vncHooksCursorWarpedTo);
+#endif
   wrap(vncHooksScreen, pScreen, BlockHandler, vncHooksBlockHandler);
 #ifdef RENDER
   ps = GetPictureScreenIfSet(pScreen);
@@ -388,6 +448,14 @@ static inline void add_changed(ScreenPtr pScreen, RegionPtr reg)
   vncHooksScreenPtr vncHooksScreen = vncHooksScreenPrivate(pScreen);
   if (vncHooksScreen->ignoreHooks)
     return;
+
+#ifdef DAMAGE
+    // If XDamage is handling updates, skip manual tracking for most operations
+    // Still track for operations XDamage might miss (like cursor changes)
+    if (vncHooksScreen->Damage)
+        return;
+#endif
+
   if (RegionNil(reg))
     return;
   vncAddChanged(pScreen->myNum,
@@ -437,6 +505,29 @@ static inline Bool is_visible(DrawablePtr drawable)
 
   return TRUE;
 }
+
+#ifdef DAMAGE
+static void vncHooksDamageReport(DamagePtr pDamage, RegionPtr pRegion, void *closure) {
+    puts("Damage reported\n");
+    ScreenPtr pScreen = (ScreenPtr) closure;
+    vncHooksScreenPtr vncHooksScreen = vncHooksScreenPrivate(pScreen);
+
+    if (vncHooksScreen->ignoreHooks)
+        return;
+
+    // Report the damage to VNC
+    if (!RegionNil(pRegion)) {
+        vncAddChanged(pScreen->myNum,
+            (const struct UpdateRect *) RegionExtents(pRegion),
+            RegionNumRects(pRegion),
+            (const struct UpdateRect *) RegionRects(pRegion));
+    }
+}
+
+static void vncHooksDamageDestroy(DamagePtr pDamage, void *closure) {
+    // Cleanup if needed
+}
+#endif
 
 /////////////////////////////////////////////////////////////////////////////
 //
@@ -499,6 +590,14 @@ static Bool vncHooksCloseScreen(ScreenPtr pScreen_)
     unwrap(vncHooksScreen, rp, rrScreenSetSize);
     unwrap(vncHooksScreen, rp, rrCrtcSet);
   }
+
+#ifdef DAMAGE
+    if (vncHooksScreen->Damage) {
+        DamageUnregister(vncHooksScreen->Damage);
+        DamageDestroy(vncHooksScreen->Damage);
+        vncHooksScreen->Damage = NULL;
+    }
+#endif
 
   DBGPRINT((stderr,"vncHooksCloseScreen: unwrapped screen functions\n"));
 
@@ -724,6 +823,20 @@ out:
 
   return ret;
 }
+
+// CursorWarpedTo - notify that the cursor was warped
+
+#if XORG >= 119
+static void vncHooksCursorWarpedTo(DeviceIntPtr pDev,
+                                   ScreenPtr pScreen_, ClientPtr pClient,
+                                   WindowPtr pWindow, SpritePtr pSprite,
+                                   int x, int y)
+{
+  SCREEN_PROLOGUE(pScreen_, CursorWarpedTo);
+  vncSetCursorPos(pScreen->myNum, x, y);
+  SCREEN_EPILOGUE(CursorWarpedTo);
+}
+#endif
 
 // BlockHandler - ignore any changes during the block handler - it's likely
 // these are just drawing the cursor.

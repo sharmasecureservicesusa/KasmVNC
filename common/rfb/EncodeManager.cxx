@@ -19,27 +19,35 @@
  * USA.
  */
 
-#include <omp.h>
-#include <stdlib.h>
-
+#include <cstdlib>
+#include <rfb/cpuid.h>
 #include <rfb/EncCache.h>
 #include <rfb/EncodeManager.h>
 #include <rfb/Encoder.h>
 #include <rfb/Palette.h>
+#include <rfb/scale_sse2.h>
 #include <rfb/SConnection.h>
 #include <rfb/ServerCore.h>
 #include <rfb/SMsgWriter.h>
 #include <rfb/UpdateTracker.h>
 #include <rfb/LogWriter.h>
 #include <rfb/Exception.h>
+#include <rfb/Watermark.h>
 
-#include <rfb/RawEncoder.h>
-#include <rfb/RREEncoder.h>
+#include <execution>
 #include <rfb/HextileEncoder.h>
-#include <rfb/ZRLEEncoder.h>
+#include <rfb/RREEncoder.h>
+#include <rfb/RawEncoder.h>
 #include <rfb/TightEncoder.h>
 #include <rfb/TightJPEGEncoder.h>
+#include <rfb/TightQOIEncoder.h>
 #include <rfb/TightWEBPEncoder.h>
+#include <rfb/ZRLEEncoder.h>
+#include <tbb/parallel_for.h>
+
+#include "encoders/EncoderProbe.h"
+#include "encoders/ScreenEncoderManager.h"
+#include "encoders/VideoEncoder.h"
 
 using namespace rfb;
 
@@ -50,14 +58,14 @@ static LogWriter vlog("EncodeManager");
 
 // Split each rectangle into smaller ones no larger than this area,
 // and no wider than this width.
-static const int SubRectMaxArea = 65536;
-static const int SubRectMaxWidth = 2048;
+static constexpr int SubRectMaxArea = 65536;
+static constexpr int SubRectMaxWidth = 2048;
 
 // The size in pixels of either side of each block tested when looking
 // for solid blocks.
-static const int SolidSearchBlock = 16;
+static constexpr int SolidSearchBlock = 16;
 // Don't bother with blocks smaller than this
-static const int SolidBlockMinArea = 2048;
+static constexpr int SolidBlockMinArea = 2048;
 
 namespace rfb {
 
@@ -68,7 +76,9 @@ enum EncoderClass {
   encoderTight,
   encoderTightJPEG,
   encoderTightWEBP,
+  encoderTightQOI,
   encoderZRLE,
+  encoderKasmVideo,
   encoderClassMax,
 };
 
@@ -88,9 +98,9 @@ struct RectInfo {
 };
 
 struct QualityInfo {
-  struct timeval lastUpdate;
+  struct timeval lastUpdate{};
   Rect rect;
-  unsigned score;
+  unsigned score{};
 };
 
 };
@@ -110,8 +120,12 @@ static const char *encoderClassName(EncoderClass klass)
     return "Tight (JPEG)";
   case encoderTightWEBP:
     return "Tight (WEBP)";
+  case encoderTightQOI:
+    return "Tight (QOI)";
   case encoderZRLE:
     return "ZRLE";
+  case encoderKasmVideo:
+    return "KasmVideo";
   case encoderClassMax:
     break;
   }
@@ -153,69 +167,84 @@ static void updateMaxVideoRes(uint16_t *x, uint16_t *y) {
   }
 }
 
-EncodeManager::EncodeManager(SConnection* conn_, EncCache *encCache_) : conn(conn_),
-  dynamicQualityMin(-1), dynamicQualityOff(-1),
-  areaCur(0), videoDetected(false), videoTimer(this),
-  maxEncodingTime(0), framesSinceEncPrint(0),
-  encCache(encCache_)
+EncodeManager::EncodeManager(SConnection *conn_, EncCache *encCache_, const FFmpeg& ffmpeg_, const video_encoders::EncoderProbe &encoder_probe_) :
+    conn(conn_), dynamicQualityMin(-1), dynamicQualityOff(-1), areaCur(0), videoDetected(false), videoTimer(this),
+    watermarkStats(0), maxEncodingTime(0), framesSinceEncPrint(0), ffmpeg(ffmpeg_), ffmpeg_available(ffmpeg.is_available()),
+    encoder_probe(encoder_probe_), encCache(encCache_)
 {
-  StatsVector::iterator iter;
+    encoders.resize(encoderClassMax, nullptr);
+    activeEncoders.resize(encoderTypeMax, encoderRaw);
 
-  encoders.resize(encoderClassMax, NULL);
-  activeEncoders.resize(encoderTypeMax, encoderRaw);
+    encoders[encoderRaw] = new RawEncoder(conn);
+    encoders[encoderRRE] = new RREEncoder(conn);
+    encoders[encoderHextile] = new HextileEncoder(conn);
+    encoders[encoderTight] = new TightEncoder(conn);
+    encoders[encoderTightJPEG] = new TightJPEGEncoder(conn);
+    encoders[encoderTightWEBP] = new TightWEBPEncoder(conn);
+    encoders[encoderTightQOI] = new TightQOIEncoder(conn);
+    encoders[encoderZRLE] = new ZRLEEncoder(conn);
 
-  encoders[encoderRaw] = new RawEncoder(conn);
-  encoders[encoderRRE] = new RREEncoder(conn);
-  encoders[encoderHextile] = new HextileEncoder(conn);
-  encoders[encoderTight] = new TightEncoder(conn);
-  encoders[encoderTightJPEG] = new TightJPEGEncoder(conn);
-  encoders[encoderTightWEBP] = new TightWEBPEncoder(conn);
-  encoders[encoderZRLE] = new ZRLEEncoder(conn);
+    if (ffmpeg_available) {
+        encoders[encoderKasmVideo] = new ScreenEncoderManager(ffmpeg,
+            encoder_probe.get_best_encoder(),
+            encoder_probe.get_available_encoders(),
+            conn,
+            {conn_->cp.width,
+                conn_->cp.height,
+                static_cast<uint8_t>(Server::frameRate),
+                static_cast<uint8_t>(Server::groupOfPicture),
+                static_cast<uint8_t>(Server::videoQualityCRFCQP)});
+    }
 
-  webpBenchResult = ((TightWEBPEncoder *) encoders[encoderTightWEBP])->benchmark();
-  vlog.info("WEBP benchmark result: %u ms", webpBenchResult);
+    video_mode_available = ffmpeg_available && Server::videoCodec[0];
 
-  unsigned videoTime = rfb::Server::videoTime;
-  if (videoTime < 1) videoTime = 1;
-  //areaPercentages = new unsigned char[videoTime * rfb::Server::frameRate]();
-  // maximum possible values, as they may change later at runtime
-  areaPercentages = new unsigned char[2000 * 60]();
+    webpBenchResult = ((TightWEBPEncoder *) encoders[encoderTightWEBP])->benchmark();
+    vlog.info("WEBP benchmark result: %u ms", webpBenchResult);
 
-  if (!rfb::Server::videoTime)
-    videoDetected = true;
+    unsigned videoTime = rfb::Server::videoTime;
+    if (videoTime < 1)
+        videoTime = 1;
+    // areaPercentages = new unsigned char[videoTime * rfb::Server::frameRate]();
+    //  maximum possible values, as they may change later at runtime
+    areaPercentages = new unsigned char[2000 * 60]();
 
-  updateMaxVideoRes(&maxVideoX, &maxVideoY);
+    if (!rfb::Server::videoTime)
+        videoDetected = true;
 
-  updates = 0;
-  memset(&copyStats, 0, sizeof(copyStats));
-  stats.resize(encoderClassMax);
-  for (iter = stats.begin();iter != stats.end();++iter) {
-    StatsVector::value_type::iterator iter2;
-    iter->resize(encoderTypeMax);
-    for (iter2 = iter->begin();iter2 != iter->end();++iter2)
-      memset(&*iter2, 0, sizeof(EncoderStats));
-  }
+    updateMaxVideoRes(&maxVideoX, &maxVideoY);
 
-  if (Server::dynamicQualityMax && Server::dynamicQualityMax <= 9 &&
-      Server::dynamicQualityMax > Server::dynamicQualityMin) {
-    dynamicQualityMin = Server::dynamicQualityMin;
-    dynamicQualityOff = Server::dynamicQualityMax - Server::dynamicQualityMin;
-  }
+    updates = 0;
+    memset(&copyStats, 0, sizeof(copyStats));
+    stats.resize(encoderClassMax);
+    for (auto iter = stats.begin(); iter != stats.end(); ++iter)
+    {
+        StatsVector::value_type::iterator iter2;
+        iter->resize(encoderTypeMax);
+        for (iter2 = iter->begin(); iter2 != iter->end(); ++iter2)
+            memset(&*iter2, 0, sizeof(EncoderStats));
+    }
+
+    if (Server::dynamicQualityMax && Server::dynamicQualityMax <= 9 &&
+        Server::dynamicQualityMax > Server::dynamicQualityMin) {
+        dynamicQualityMin = Server::dynamicQualityMin;
+        dynamicQualityOff = Server::dynamicQualityMax - Server::dynamicQualityMin;
+    }
+
+    const auto num_cores = cpu_info::cores_count;
+    arena.initialize(num_cores);
 }
 
 EncodeManager::~EncodeManager()
 {
-  std::vector<Encoder*>::iterator iter;
+    logStats();
 
-  logStats();
+    delete[] areaPercentages;
 
-  delete [] areaPercentages;
+    for (auto iter = encoders.begin(); iter != encoders.end(); ++iter)
+        delete *iter;
 
-  for (iter = encoders.begin();iter != encoders.end();iter++)
-    delete *iter;
-
-  for (std::list<QualityInfo*>::iterator it = qualityList.begin(); it != qualityList.end(); it++)
-    delete *it;
+    for (auto it = qualityList.begin(); it != qualityList.end(); ++it)
+        delete *it;
 }
 
 void EncodeManager::logStats()
@@ -292,6 +321,11 @@ void EncodeManager::logStats()
   vlog.info("  Total: %s, %s", a, b);
   iecPrefix(bytes, "B", a, sizeof(a));
   vlog.info("         %s (1:%g ratio)", a, ratio);
+
+  if (watermarkData) {
+    siPrefix(watermarkStats, "B", a, sizeof(a));
+    vlog.info("  Watermark data sent: %s", a);
+  }
 }
 
 bool EncodeManager::supported(int encoding)
@@ -318,59 +352,63 @@ void EncodeManager::pruneLosslessRefresh(const Region& limits)
   lossyRegion.assign_intersect(limits);
 }
 
-void EncodeManager::writeUpdate(const UpdateInfo& ui, const PixelBuffer* pb,
-                                const RenderedCursor* renderedCursor,
+void EncodeManager::writeUpdate(const UpdateInfo& ui, const ScreenSet &layout, const PixelBuffer* pb,
+                                const RenderedCursor* renderedCursor, bool fullRefreshRequested,
                                 size_t maxUpdateSize)
 {
     curMaxUpdateSize = maxUpdateSize;
-    doUpdate(true, ui.changed, ui.copied, ui.copy_delta, ui.copypassed, pb, renderedCursor);
+    doUpdate(true, ui.changed, ui.copied, ui.copy_delta, ui.copypassed, layout, pb, renderedCursor, fullRefreshRequested);
 }
 
-void EncodeManager::writeLosslessRefresh(const Region& req, const PixelBuffer* pb,
+void EncodeManager::writeLosslessRefresh(const Region& req,  const ScreenSet &layout, const PixelBuffer* pb,
                                          const RenderedCursor* renderedCursor,
                                          size_t maxUpdateSize)
 {
-    if (videoDetected)
+    if (videoDetected || video_mode_available)
         return;
 
     doUpdate(false, getLosslessRefresh(req, maxUpdateSize),
-             Region(), Point(), std::vector<CopyPassRect>(), pb, renderedCursor);
+             Region(), Point(), std::vector<CopyPassRect>(), layout, pb, renderedCursor);
 }
 
 void EncodeManager::doUpdate(bool allowLossy, const Region& changed_,
                              const Region& copied, const Point& copyDelta,
                              const std::vector<CopyPassRect>& copypassed,
+                             const ScreenSet &layout,
                              const PixelBuffer* pb,
-                             const RenderedCursor* renderedCursor)
-{
+                             const RenderedCursor* renderedCursor,
+                             bool fullRefreshRequested) {
     int nRects;
     Region changed, cursorRegion;
     struct timeval start;
-    unsigned screenArea;
 
     updates++;
+    conn->getImageStream()->setFrameNumber(updates);
 
     // The video resolution may have changed, check it
     if (conn->cp.kasmPassed[ConnParams::KASM_MAX_VIDEO_RESOLUTION])
         updateMaxVideoRes(&maxVideoX, &maxVideoY);
+
+    // The dynamic quality params may have changed
+    if (Server::dynamicQualityMax && Server::dynamicQualityMax <= 9 &&
+        Server::dynamicQualityMax > Server::dynamicQualityMin) {
+        dynamicQualityMin = Server::dynamicQualityMin;
+        dynamicQualityOff = Server::dynamicQualityMax - Server::dynamicQualityMin;
+        } else if (Server::dynamicQualityMin >= 0) {
+            dynamicQualityMin = Server::dynamicQualityMin;
+            dynamicQualityOff = 0;
+        }
 
     prepareEncoders(allowLossy);
 
     changed = changed_;
 
     gettimeofday(&start, NULL);
+    memset(&jpegstats, 0, sizeof(codecstats_t));
+    memset(&webpstats, 0, sizeof(codecstats_t));
 
     if (allowLossy && activeEncoders[encoderFullColour] == encoderTightWEBP) {
-        const unsigned rate = 1024 * 1000 / rfb::Server::frameRate;
-
-        screenArea = pb->getRect().width() * pb->getRect().height();
-        screenArea *= 1024;
-        screenArea /= 256 * 256;
-        screenArea *= webpBenchResult;
-        // Encoding the entire screen would take this many 1024*msecs, worst case
-
-        // Calculate how many us we can send webp for, before switching to jpeg
-        webpFallbackUs = rate * rate / screenArea;
+        webpFallbackUs = (1000 * 1000 / rfb::Server::frameRate) * (static_cast<double>(Server::webpEncodingTime) / 100.0);
     }
 
     /*
@@ -378,17 +416,22 @@ void EncodeManager::doUpdate(bool allowLossy, const Region& changed_,
      * magical pixel buffer, so split it out from the changed region.
      */
     if (renderedCursor != NULL) {
-      cursorRegion = changed.intersect(renderedCursor->getEffectiveRect());
-      changed.assign_subtract(renderedCursor->getEffectiveRect());
+        cursorRegion = changed.intersect(renderedCursor->getEffectiveRect());
+        changed.assign_subtract(renderedCursor->getEffectiveRect());
     }
 
+    const bool writeWatermark = watermarkData && conn->sendWatermark();
+
     if (conn->cp.supportsLastRect)
-      nRects = 0xFFFF;
+        nRects = 0xFFFF;
     else {
-      nRects = copied.numRects();
-      nRects += copypassed.size();
-      nRects += computeNumRects(changed);
-      nRects += computeNumRects(cursorRegion);
+        nRects = copied.numRects();
+        nRects += copypassed.size();
+        nRects += computeNumRects(changed);
+        nRects += computeNumRects(cursorRegion);
+
+        if (writeWatermark)
+            nRects++;
     }
 
     conn->writer()->writeFramebufferUpdateStart(nRects);
@@ -396,37 +439,112 @@ void EncodeManager::doUpdate(bool allowLossy, const Region& changed_,
     writeCopyRects(copied, copyDelta);
     writeCopyPassRects(copypassed);
 
-    /*
-     * We start by searching for solid rects, which are then removed
-     * from the changed region.
-     */
-    if (conn->cp.supportsLastRect)
-      writeSolidRects(&changed, pb);
+    //gettimeofday(&t5, NULL);
 
-    writeRects(changed, pb,
-               &start, true);
-    if (!videoDetected) // In case detection happened between the calls
-      writeRects(cursorRegion, renderedCursor);
+    bool video_mode = video_mode_available && !conn->cp.supportsImageChannel &&
+                      conn->cp.encoder_config.encoder != KasmVideoEncoders::Encoder::unavailable;
+    if (video_mode) {
+        video_mode = updateVideo(changed, layout, pb, fullRefreshRequested);
+        if (!video_mode) {
+            conn->cp.encoder_config.encoder = KasmVideoEncoders::Encoder::unavailable;
+            if (conn->cp.supportsWebRTCMedia)
+                conn->markWrtcEncoderFailed();
+        }
+    }
+
+    if (!video_mode) {
+        /*
+         * We start by searching for solid rects, which are then removed
+         * from the changed region.
+         */
+        if (conn->cp.supportsLastRect && !conn->cp.qoiUsable())
+            writeSolidRects(&changed, pb);
+
+        writeRects(changed, pb, &start, true);
+        if (!videoDetected) // In case detection happened between the calls
+            writeRects(cursorRegion, renderedCursor);
+    }
+
+    if (writeWatermark) {
+        beforeLength = conn->getRectOutStream()->length();
+
+        const Rect rect(0, 0, pb->width(), pb->height());
+        TightEncoder *encoder = ((TightEncoder *) encoders[encoderTight]);
+
+        conn->writer()->startRect(rect, encoder->encoding);
+        encoder->writeWatermarkRect(
+            watermarkData, watermarkDataLen, watermarkInfo.r, watermarkInfo.g, watermarkInfo.b, watermarkInfo.a);
+        conn->writer()->endRect();
+
+        watermarkStats += conn->getRectOutStream()->length() - beforeLength;
+        conn->watermarkWritten();
+    }
 
     updateQualities();
 
+    DEBUG_STOPWATCH_PRINT_MSG_MS(vlog, start, "FRAME TOTAL TIME");
     conn->writer()->writeFramebufferUpdateEnd();
+}
+
+void EncodeManager::forceVideoScreenKeyframe(uint8_t screenId) {
+    auto *screen_encoder_manager = dynamic_cast<ScreenEncoderManager<> *>(encoders[encoderKasmVideo]);
+    if (screen_encoder_manager)
+        screen_encoder_manager->force_keyframe(screenId);
+}
+
+void EncodeManager::setVideoScreenMaxBitrate(uint8_t screenId, int bps) {
+    auto *screen_encoder_manager = dynamic_cast<ScreenEncoderManager<> *>(encoders[encoderKasmVideo]);
+    if (screen_encoder_manager)
+        screen_encoder_manager->set_max_bitrate(screenId, bps);
+}
+
+bool EncodeManager::updateVideo(const Region &changed, const ScreenSet &layout, const PixelBuffer *pb, bool fullRefreshRequested) {
+    auto *screen_encoder_manager = dynamic_cast<ScreenEncoderManager<> *>(encoders[encoderKasmVideo]);
+    if (!screen_encoder_manager)
+        return false;
+
+    if (screen_encoder_manager->get_encoder_config().encoder != conn->cp.encoder_config.encoder) {
+        screen_encoder_manager->clear();
+        screen_encoder_manager->set_params(conn->cp.encoder_config,
+            encoder_probe.get_available_encoders(),
+            {0,
+                0,
+                static_cast<uint8_t>(Server::frameRate),
+                static_cast<uint8_t>(Server::groupOfPicture),
+                static_cast<uint8_t>(Server::videoQualityCRFCQP)});
+    }
+
+    if (!screen_encoder_manager->sync_layout(layout, changed))
+        return false;
+
+    static const Palette palette;
+    if (!screen_encoder_manager->writeFrame(pb, palette, fullRefreshRequested)) {
+        // Frames that did render were dropped, so the encoders hold references the client never got.
+        // Rebuild them (starting with an IDR) if video is re-enabled instead of resuming them.
+        screen_encoder_manager->clear();
+        return false;
+    }
+
+    std::vector<Rect> rects;
+    changed.get_rects(&rects);
+    updateVideoStats(rects, pb);
+
+    return true;
 }
 
 void EncodeManager::prepareEncoders(bool allowLossy)
 {
-  enum EncoderClass solid, bitmap, bitmapRLE;
-  enum EncoderClass indexed, indexedRLE, fullColour;
+  EncoderClass bitmap, bitmapRLE;
+  EncoderClass indexedRLE, fullColour;
 
-  rdr::S32 preferred;
-
-  std::vector<int>::iterator iter;
-
-  solid = bitmap = bitmapRLE = encoderRaw;
-  indexed = indexedRLE = fullColour = encoderRaw;
+  auto solid = bitmap = bitmapRLE = encoderRaw;
+  auto indexed = indexedRLE = fullColour = encoderRaw;
 
   // Try to respect the client's wishes
-  preferred = conn->getPreferredEncoding();
+  const auto preferred = conn->getPreferredEncoding();
+  const bool isHighBppSupported = conn->cp.pf().bpp >= 16;
+  const bool isHighBppLossyAllowed = isHighBppSupported && allowLossy;
+
   switch (preferred) {
   case encodingRRE:
     // Horrible for anything high frequency and/or lots of colours
@@ -437,11 +555,11 @@ void EncodeManager::prepareEncoders(bool allowLossy)
     bitmapRLE = indexedRLE = fullColour = encoderHextile;
     break;
   case encodingTight:
-    if (encoders[encoderTightWEBP]->isSupported() &&
-        (conn->cp.pf().bpp >= 16) && allowLossy)
+    if (encoders[encoderTightQOI]->isSupported() && isHighBppSupported)
+      fullColour = encoderTightQOI;
+    else if (encoders[encoderTightWEBP]->isSupported() && isHighBppLossyAllowed)
       fullColour = encoderTightWEBP;
-    else if (encoders[encoderTightJPEG]->isSupported() &&
-        (conn->cp.pf().bpp >= 16) && allowLossy)
+    else if (encoders[encoderTightJPEG]->isSupported() && isHighBppLossyAllowed)
       fullColour = encoderTightJPEG;
     else
       fullColour = encoderTight;
@@ -458,11 +576,11 @@ void EncodeManager::prepareEncoders(bool allowLossy)
   // Any encoders still unassigned?
 
   if (fullColour == encoderRaw) {
-    if (encoders[encoderTightWEBP]->isSupported() &&
-        (conn->cp.pf().bpp >= 16) && allowLossy)
+    if (encoders[encoderTightQOI]->isSupported() && isHighBppSupported)
+      fullColour = encoderTightQOI;
+    else if (encoders[encoderTightWEBP]->isSupported() && isHighBppLossyAllowed)
       fullColour = encoderTightWEBP;
-    else if (encoders[encoderTightJPEG]->isSupported() &&
-        (conn->cp.pf().bpp >= 16) && allowLossy)
+    else if (encoders[encoderTightJPEG]->isSupported() && isHighBppLossyAllowed)
       fullColour = encoderTightJPEG;
     else if (encoders[encoderZRLE]->isSupported())
       fullColour = encoderZRLE;
@@ -507,6 +625,19 @@ void EncodeManager::prepareEncoders(bool allowLossy)
     indexed = indexedRLE = fullColour = encoderTightJPEG;
   }
 
+  if (conn->cp.supportsImageChannel) {
+      const auto tightFamily = [](auto &e) {
+          if (e != encoderTight && e != encoderTightJPEG && e != encoderTightWEBP)
+              e = encoderTight;
+      };
+      tightFamily(solid);
+      tightFamily(bitmap);
+      tightFamily(bitmapRLE);
+      tightFamily(indexed);
+      tightFamily(indexedRLE);
+      tightFamily(fullColour);
+  }
+
   activeEncoders[encoderSolid] = solid;
   activeEncoders[encoderBitmap] = bitmap;
   activeEncoders[encoderBitmapRLE] = bitmapRLE;
@@ -514,10 +645,8 @@ void EncodeManager::prepareEncoders(bool allowLossy)
   activeEncoders[encoderIndexedRLE] = indexedRLE;
   activeEncoders[encoderFullColour] = fullColour;
 
-  for (iter = activeEncoders.begin(); iter != activeEncoders.end(); ++iter) {
-    Encoder *encoder;
-
-    encoder = encoders[*iter];
+  for (const auto activeEncoder : activeEncoders) {
+    auto *encoder = encoders[activeEncoder];
 
     encoder->setCompressLevel(conn->cp.compressLevel);
     encoder->setQualityLevel(conn->cp.qualityLevel);
@@ -588,7 +717,7 @@ int EncodeManager::computeNumRects(const Region& changed)
 
     // No split necessary?
     if ((((w*h) < SubRectMaxArea) && (w < SubRectMaxWidth)) ||
-        (videoDetected && !encoders[encoderTightWEBP]->isSupported())) {
+        (videoDetected && !video_mode_available && !encoders[encoderTightWEBP]->isSupported())) {
       numRects += 1;
       continue;
     }
@@ -607,56 +736,60 @@ int EncodeManager::computeNumRects(const Region& changed)
   return numRects;
 }
 
-Encoder *EncodeManager::startRect(const Rect& rect, int type, const bool trackQuality,
-                                  const uint8_t isWebp)
-{
-  Encoder *encoder;
-  int klass, equiv;
+Encoder *EncodeManager::startRect(const Rect &rect, int type, const bool trackQuality, const startRectOverride overrider) {
+    activeType = type;
 
-  activeType = type;
-  klass = activeEncoders[activeType];
-  if (isWebp)
-    klass = encoderTightWEBP;
+    int klass;
 
-  beforeLength = conn->getOutStream()->length();
+    switch (overrider) {
+        case STARTRECT_OVERRIDE_WEBP:
+            klass = encoderTightWEBP;
+            break;
+        case STARTRECT_OVERRIDE_KASMVIDEO:
+            klass = encoderKasmVideo;
+            break;
+        default:
+            klass = activeEncoders[activeType];
+    }
 
-  stats[klass][activeType].rects++;
-  stats[klass][activeType].pixels += rect.area();
-  equiv = 12 + rect.area() * (conn->cp.pf().bpp/8);
-  stats[klass][activeType].equivalent += equiv;
+    beforeLength = static_cast<int>(conn->getRectOutStream()->length());
 
-  encoder = encoders[klass];
-  conn->writer()->startRect(rect, encoder->encoding);
+    stats[klass][activeType].rects++;
+    stats[klass][activeType].pixels += rect.area();
+    const int equiv = 12 + rect.area() * (conn->cp.pf().bpp >> 3);
+    stats[klass][activeType].equivalent += equiv;
 
-  if (type == encoderFullColour && dynamicQualityMin > -1 && trackQuality) {
-    trackRectQuality(rect);
+    Encoder *encoder = encoders[klass];
+    conn->writer()->startRect(rect, encoder->encoding);
 
-    // Set the dynamic quality here. Unset fine quality, as it would overrule us
-    encoder->setQualityLevel(scaledQuality(rect));
-    encoder->setFineQualityLevel(-1, subsampleUndefined);
-  }
+    if (type == encoderFullColour && dynamicQualityMin > -1 && trackQuality) {
+        trackRectQuality(rect);
 
-  if (encoder->flags & EncoderLossy && (!encoder->treatLossless() || videoDetected))
-    lossyRegion.assign_union(Region(rect));
-  else
-    lossyRegion.assign_subtract(Region(rect));
+        // Set the dynamic quality here. Unset fine quality, as it would overrule us
+        encoder->setQualityLevel(scaledQuality(rect));
+        encoder->setFineQualityLevel(-1, subsampleUndefined);
+    }
 
-  return encoder;
+    if (encoder->flags & EncoderLossy && (!encoder->treatLossless() || videoDetected))
+        lossyRegion.assign_union(Region(rect));
+    else
+        lossyRegion.assign_subtract(Region(rect));
+
+    return encoder;
 }
 
-void EncodeManager::endRect(const uint8_t isWebp)
+void EncodeManager::endRect(const startRectOverride overrider)
 {
-  int klass;
-  int length;
+    conn->writer()->endRect();
+    const auto length = conn->getRectOutStream()->length() - beforeLength;
+    auto klass = activeEncoders[activeType];
 
-  conn->writer()->endRect();
+    if (overrider == STARTRECT_OVERRIDE_WEBP)
+        klass = encoderTightWEBP;
+    else if (overrider == STARTRECT_OVERRIDE_KASMVIDEO)
+        klass = encoderKasmVideo;
 
-  length = conn->getOutStream()->length() - beforeLength;
-
-  klass = activeEncoders[activeType];
-  if (isWebp)
-    klass = encoderTightWEBP;
-  stats[klass][activeType].bytes += length;
+    stats[klass][activeType].bytes += length;
 }
 
 void EncodeManager::writeCopyPassRects(const std::vector<CopyPassRect>& copypassed)
@@ -665,7 +798,7 @@ void EncodeManager::writeCopyPassRects(const std::vector<CopyPassRect>& copypass
 
   Region lossyCopy;
 
-  beforeLength = conn->getOutStream()->length();
+  beforeLength = conn->getRectOutStream()->length();
 
   for (rect = copypassed.begin(); rect != copypassed.end(); ++rect) {
     int equiv;
@@ -685,7 +818,7 @@ void EncodeManager::writeCopyPassRects(const std::vector<CopyPassRect>& copypass
     lossyRegion.assign_union(lossyCopy);
   }
 
-  copyStats.bytes += conn->getOutStream()->length() - beforeLength;
+  copyStats.bytes += conn->getRectOutStream()->length() - beforeLength;
 }
 
 void EncodeManager::writeCopyRects(const Region& copied, const Point& delta)
@@ -695,7 +828,7 @@ void EncodeManager::writeCopyRects(const Region& copied, const Point& delta)
 
   Region lossyCopy;
 
-  beforeLength = conn->getOutStream()->length();
+  beforeLength = conn->getRectOutStream()->length();
 
   copied.get_rects(&rects, delta.x <= 0, delta.y <= 0);
   for (rect = rects.begin(); rect != rects.end(); ++rect) {
@@ -710,7 +843,7 @@ void EncodeManager::writeCopyRects(const Region& copied, const Point& delta)
                                    rect->tl.y - delta.y);
   }
 
-  copyStats.bytes += conn->getOutStream()->length() - beforeLength;
+  copyStats.bytes += conn->getRectOutStream()->length() - beforeLength;
 
   lossyCopy = lossyRegion;
   lossyCopy.translate(delta);
@@ -825,14 +958,12 @@ void EncodeManager::findSolidRect(const Rect& rect, Region *changed,
   }
 }
 
-void EncodeManager::checkWebpFallback(const struct timeval *start) {
+void EncodeManager::checkWebpFallback(const timeval *start) {
     // Have we taken too long for the frame? If so, drop from WEBP to JPEG
-    if (start && activeEncoders[encoderFullColour] == encoderTightWEBP && !webpTookTooLong) {
-        unsigned us;
-        us = msSince(start) * 1024;
+    if (start && activeEncoders[encoderFullColour] == encoderTightWEBP && !webpTookTooLong.load(std::memory_order_relaxed)) {
+        const auto us = msSince(start) * 1000;
         if (us > webpFallbackUs)
-            #pragma omp atomic
-            webpTookTooLong |= true;
+            webpTookTooLong.store(true, std::memory_order_relaxed);
     }
 }
 
@@ -843,7 +974,7 @@ bool EncodeManager::handleTimeout(Timer* t)
 
     unsigned videoTime = rfb::Server::videoTime;
     if (videoTime < 1) videoTime = 1;
-    memset(areaPercentages, 0, videoTime * rfb::Server::frameRate);
+    memset(areaPercentages, 0, static_cast<size_t>(videoTime) * rfb::Server::frameRate);
 
     // Mark the entire screen as changed, so that scaled parts get refreshed
     // Note: different from the lossless area. That already queues an update,
@@ -857,17 +988,14 @@ bool EncodeManager::handleTimeout(Timer* t)
 
 void EncodeManager::updateVideoStats(const std::vector<Rect> &rects, const PixelBuffer* pb)
 {
-  std::vector<Rect>::const_iterator rect;
-  uint32_t i;
-
-  if (!rfb::Server::videoTime) {
-    videoDetected = true;
-    return;
-  }
+    if (!rfb::Server::videoTime) {
+        videoDetected = true;
+        return;
+    }
 
   unsigned area = 0;
   const unsigned samples = rfb::Server::videoTime * rfb::Server::frameRate;
-  for (rect = rects.begin(); rect != rects.end(); ++rect) {
+  for (auto rect = rects.begin(); rect != rects.end(); ++rect) {
     area += rect->area();
   }
   area *= 100;
@@ -878,7 +1006,7 @@ void EncodeManager::updateVideoStats(const std::vector<Rect> &rects, const Pixel
   areaCur %= samples;
 
   area = 0;
-  for (i = 0; i < samples; i++)
+  for (uint32_t i = 0; i < samples; i++)
     area += areaPercentages[i];
   area /= samples;
 
@@ -893,7 +1021,7 @@ void EncodeManager::updateVideoStats(const std::vector<Rect> &rects, const Pixel
   }
 }
 
-static PixelBuffer *nearestScale(const PixelBuffer *pb, const uint16_t w, const uint16_t h,
+PixelBuffer *rfb::nearestScale(const PixelBuffer *pb, const uint16_t w, const uint16_t h,
                                  const float diff)
 {
   ManagedPixelBuffer *newpb = new ManagedPixelBuffer(pb->getPF(), w, h);
@@ -918,7 +1046,7 @@ static PixelBuffer *nearestScale(const PixelBuffer *pb, const uint16_t w, const 
   return newpb;
 }
 
-static PixelBuffer *bilinearScale(const PixelBuffer *pb, const uint16_t w, const uint16_t h,
+PixelBuffer *rfb::bilinearScale(const PixelBuffer *pb, const uint16_t w, const uint16_t h,
                                  const float diff)
 {
   ManagedPixelBuffer *newpb = new ManagedPixelBuffer(pb->getPF(), w, h);
@@ -966,10 +1094,68 @@ static PixelBuffer *bilinearScale(const PixelBuffer *pb, const uint16_t w, const
   return newpb;
 }
 
-static PixelBuffer *progressiveBilinearScale(const PixelBuffer *pb,
+PixelBuffer *rfb::progressiveBilinearScale(const PixelBuffer *pb,
                                  const uint16_t tgtw, const uint16_t tgth,
                                  const float tgtdiff)
 {
+  if (cpu_info::has_sse2) {
+    if (tgtdiff >= 0.5f) {
+      ManagedPixelBuffer *newpb = new ManagedPixelBuffer(pb->getPF(), tgtw, tgth);
+
+      int oldstride, newstride;
+      const rdr::U8 *oldpx = pb->getBuffer(pb->getRect(), &oldstride);
+      rdr::U8 *newpx = newpb->getBufferRW(newpb->getRect(), &newstride);
+
+      SSE2_scale(oldpx, tgtw, tgth, newpx, oldstride, newstride, tgtdiff);
+      return newpb;
+    }
+
+    PixelBuffer *newpb;
+    uint16_t neww, newh, oldw, oldh;
+    bool del = false;
+
+    do {
+      oldw = pb->getRect().width();
+      oldh = pb->getRect().height();
+      neww = oldw / 2;
+      newh = oldh / 2;
+
+      newpb = new ManagedPixelBuffer(pb->getPF(), neww, newh);
+
+      int oldstride, newstride;
+      const rdr::U8 *oldpx = pb->getBuffer(pb->getRect(), &oldstride);
+      rdr::U8 *newpx = ((ManagedPixelBuffer *) newpb)->getBufferRW(newpb->getRect(),
+                                                                   &newstride);
+
+      SSE2_halve(oldpx, neww, newh, newpx, oldstride, newstride);
+
+      if (del)
+        delete pb;
+      del = true;
+
+      pb = newpb;
+    } while (tgtw * 2 < neww);
+
+    // Final, non-halving step
+    if (tgtw != neww || tgth != newh) {
+      oldw = pb->getRect().width();
+      oldh = pb->getRect().height();
+
+      newpb = new ManagedPixelBuffer(pb->getPF(), tgtw, tgth);
+
+      int oldstride, newstride;
+      const rdr::U8 *oldpx = pb->getBuffer(pb->getRect(), &oldstride);
+      rdr::U8 *newpx = ((ManagedPixelBuffer *) newpb)->getBufferRW(newpb->getRect(),
+                                                                   &newstride);
+
+      SSE2_scale(oldpx, tgtw, tgth, newpx, oldstride, newstride, tgtw / (float) oldw);
+      if (del)
+        delete pb;
+    }
+
+    return newpb;
+  } // SSE2
+
   if (tgtdiff >= 0.5f)
     return bilinearScale(pb, tgtw, tgth, tgtdiff);
 
@@ -1009,17 +1195,13 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
                                const bool mainScreen)
 {
   std::vector<Rect> rects, subrects, scaledrects;
-  std::vector<Rect>::const_iterator rect;
   std::vector<uint8_t> encoderTypes;
   std::vector<uint8_t> isWebp, fromCache;
   std::vector<Palette> palettes;
   std::vector<std::vector<uint8_t> > compresseds;
-  uint32_t i;
+  std::vector<uint32_t> ms;
 
-  if (rfb::Server::rectThreads > 0)
-    omp_set_num_threads(rfb::Server::rectThreads);
-
-  webpTookTooLong = false;
+  webpTookTooLong.store(false, std::memory_order_relaxed);
   changed.get_rects(&rects);
 
   // Update stats
@@ -1027,25 +1209,25 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
     updateVideoStats(rects, pb);
   }
 
-  if (videoDetected) {
-    rects.clear();
-    rects.push_back(pb->getRect());
+  if (pb && videoDetected && !video_mode_available) {
+      rects.clear();
+      rects.push_back(pb->getRect());
   }
 
   subrects.reserve(rects.size() * 1.5f);
 
-  for (rect = rects.begin(); rect != rects.end(); ++rect) {
-    int w, h, sw, sh;
+  for (const auto& rect : rects) {
+    int sw, sh;
     Rect sr;
 
-    w = rect->width();
-    h = rect->height();
+    const auto w = rect.width();
+    const auto h = rect.height();
 
     // No split necessary?
     if ((((w*h) < SubRectMaxArea) && (w < SubRectMaxWidth)) ||
-        (videoDetected && !encoders[encoderTightWEBP]->isSupported())) {
-      subrects.push_back(*rect);
-      trackRectQuality(*rect);
+        (videoDetected && !video_mode_available && !encoders[encoderTightWEBP]->isSupported())) {
+      subrects.push_back(rect);
+      trackRectQuality(rect);
       continue;
     }
 
@@ -1056,15 +1238,15 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
 
     sh = SubRectMaxArea / sw;
 
-    for (sr.tl.y = rect->tl.y; sr.tl.y < rect->br.y; sr.tl.y += sh) {
+    for (sr.tl.y = rect.tl.y; sr.tl.y < rect.br.y; sr.tl.y += sh) {
       sr.br.y = sr.tl.y + sh;
-      if (sr.br.y > rect->br.y)
-        sr.br.y = rect->br.y;
+      if (sr.br.y > rect.br.y)
+        sr.br.y = rect.br.y;
 
-      for (sr.tl.x = rect->tl.x; sr.tl.x < rect->br.x; sr.tl.x += sw) {
+      for (sr.tl.x = rect.tl.x; sr.tl.x < rect.br.x; sr.tl.x += sw) {
         sr.br.x = sr.tl.x + sw;
-        if (sr.br.x > rect->br.x)
-          sr.br.x = rect->br.x;
+        if (sr.br.x > rect.br.x)
+          sr.br.x = rect.br.x;
 
         subrects.push_back(sr);
         trackRectQuality(sr);
@@ -1072,81 +1254,95 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
     }
   }
 
-  encoderTypes.resize(subrects.size());
-  isWebp.resize(subrects.size());
-  fromCache.resize(subrects.size());
-  palettes.resize(subrects.size());
-  compresseds.resize(subrects.size());
-  scaledrects.resize(subrects.size());
+  const size_t subrects_size = subrects.size();
+
+  encoderTypes.resize(subrects_size);
+  isWebp.resize(subrects_size);
+  fromCache.resize(subrects_size);
+  palettes.resize(subrects_size);
+  compresseds.resize(subrects_size);
+  scaledrects.resize(subrects_size);
+  ms.resize(subrects_size);
 
   // In case the current resolution is above the max video res, and video was detected,
   // scale to that res, keeping aspect ratio
+  struct timeval scalestart;
+  gettimeofday(&scalestart, NULL);
+
   const PixelBuffer *scaledpb = NULL;
-  if (videoDetected &&
+  if (pb && videoDetected && !video_mode_available &&
       (maxVideoX < pb->getRect().width() || maxVideoY < pb->getRect().height())) {
-    const float xdiff = maxVideoX / (float) pb->getRect().width();
-    const float ydiff = maxVideoY / (float) pb->getRect().height();
+      const float xdiff = maxVideoX / (float) pb->getRect().width();
+      const float ydiff = maxVideoY / (float) pb->getRect().height();
 
-    const float diff = xdiff < ydiff ? xdiff : ydiff;
+      const float diff = xdiff < ydiff ? xdiff : ydiff;
 
-    const uint16_t neww = pb->getRect().width() * diff;
-    const uint16_t newh = pb->getRect().height() * diff;
-    switch (Server::videoScaling) {
-      case 0:
-        scaledpb = nearestScale(pb, neww, newh,
-                      diff);
-      break;
-      case 1:
-        scaledpb = bilinearScale(pb, neww, newh,
-                      diff);
-      break;
-      case 2:
-        scaledpb = progressiveBilinearScale(pb, neww, newh,
-                      diff);
-      break;
-    }
-
-    for (i = 0; i < subrects.size(); ++i) {
-      const Rect old = scaledrects[i] = subrects[i];
-      scaledrects[i].br.x *= diff;
-      scaledrects[i].br.y *= diff;
-      scaledrects[i].tl.x *= diff;
-      scaledrects[i].tl.y *= diff;
-
-      // Make sure everything is at least one pixel still
-      if (old.br.x != old.tl.x && scaledrects[i].br.x == scaledrects[i].tl.x) {
-        if (scaledrects[i].br.x < neww - 1)
-          scaledrects[i].br.x++;
-        else
-          scaledrects[i].tl.x--;
+      const uint16_t neww = pb->getRect().width() * diff;
+      const uint16_t newh = pb->getRect().height() * diff;
+      switch (Server::videoScaling) {
+          case 0:
+              scaledpb = nearestScale(pb, neww, newh, diff);
+              break;
+          case 1:
+              scaledpb = bilinearScale(pb, neww, newh, diff);
+              break;
+          case 2:
+              scaledpb = progressiveBilinearScale(pb, neww, newh, diff);
+              break;
       }
 
-      if (old.br.y != old.tl.y && scaledrects[i].br.y == scaledrects[i].tl.y) {
-        if (scaledrects[i].br.y < newh - 1)
-          scaledrects[i].br.y++;
-        else
-          scaledrects[i].tl.y--;
+      for (uint32_t i = 0; i < subrects_size; ++i) {
+          const Rect old = scaledrects[i] = subrects[i];
+          scaledrects[i].br.x *= diff;
+          scaledrects[i].br.y *= diff;
+          scaledrects[i].tl.x *= diff;
+          scaledrects[i].tl.y *= diff;
+
+          // Make sure everything is at least one pixel still
+          if (old.br.x != old.tl.x && scaledrects[i].br.x == scaledrects[i].tl.x) {
+              if (scaledrects[i].br.x < neww - 1)
+                  scaledrects[i].br.x++;
+              else
+                  scaledrects[i].tl.x--;
+          }
+
+          if (old.br.y != old.tl.y && scaledrects[i].br.y == scaledrects[i].tl.y) {
+              if (scaledrects[i].br.y < newh - 1)
+                  scaledrects[i].br.y++;
+              else
+                  scaledrects[i].tl.y--;
+          }
       }
-    }
   }
+  scalingTime = msSince(&scalestart);
 
-  #pragma omp parallel for schedule(dynamic, 1)
-  for (i = 0; i < subrects.size(); ++i) {
-    encoderTypes[i] = getEncoderType(subrects[i], pb, &palettes[i], compresseds[i],
-                                     &isWebp[i], &fromCache[i],
-                                     scaledpb, scaledrects[i]);
-    checkWebpFallback(start);
+    arena.execute([&] {
+        tbb::parallel_for(static_cast<size_t>(0), subrects_size, [&](size_t i) {
+            encoderTypes[i] = getEncoderType(subrects[i], pb, &palettes[i], compresseds[i],
+                        &isWebp[i], &fromCache[i],
+                        scaledpb, scaledrects[i], ms[i]);
+            checkWebpFallback(start);
+        });
+    });
+
+  for (uint32_t i = 0; i < subrects_size; ++i) {
+    if (encoderTypes[i] == encoderFullColour) {
+      if (isWebp[i])
+        webpstats.ms += ms[i];
+      else
+        jpegstats.ms += ms[i]; // Also covers QOI for now
+    }
   }
 
   if (start) {
     encodingTime = msSince(start);
 
-    if (vlog.getLevel() >= vlog.LEVEL_DEBUG) {
+    if (vlog.getLevel() >= rfb::LogWriter::LEVEL_DEBUG) {
       framesSinceEncPrint++;
       if (maxEncodingTime < encodingTime)
         maxEncodingTime = encodingTime;
 
-      if (framesSinceEncPrint >= rfb::Server::frameRate) {
+      if (framesSinceEncPrint >= (unsigned) rfb::Server::frameRate) {
         vlog.info("Max encoding time during the last %u frames: %u ms (limit %u, near limit %.0f)",
                   framesSinceEncPrint, maxEncodingTime, 1000/rfb::Server::frameRate,
                   1000/rfb::Server::frameRate * 0.8f);
@@ -1156,17 +1352,24 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
     }
   }
 
-  if (webpTookTooLong)
+  if (webpTookTooLong.load(std::memory_order_relaxed))
     activeEncoders[encoderFullColour] = encoderTightJPEG;
 
-  for (i = 0; i < subrects.size(); ++i) {
-    if (encCache->enabled && compresseds[i].size() && !fromCache[i]) {
-      void *tmp = malloc(compresseds[i].size());
-      memcpy(tmp, &compresseds[i][0], compresseds[i].size());
-      encCache->add(isWebp[i] ? encoderTightWEBP : encoderTightJPEG,
-                    subrects[i].tl.x, subrects[i].tl.y, subrects[i].width(), subrects[i].height(),
-                    compresseds[i].size(), tmp);
-    }
+  for (uint32_t i = 0; i < subrects_size; ++i) {
+      if (encCache && encCache->enabled && !compresseds[i].empty() && !fromCache[i] &&
+          !encoders[encoderTightQOI]->isSupported()) {
+          void *tmp = malloc(compresseds[i].size());
+          if (tmp) {
+              memcpy(tmp, &compresseds[i][0], compresseds[i].size());
+              encCache->add(isWebp[i] ? encoderTightWEBP : encoderTightJPEG,
+                  subrects[i].tl.x,
+                  subrects[i].tl.y,
+                  subrects[i].width(),
+                  subrects[i].height(),
+                  compresseds[i].size(),
+                  tmp);
+          }
+      }
 
     writeSubRect(subrects[i], pb, encoderTypes[i], palettes[i], compresseds[i], isWebp[i]);
   }
@@ -1178,17 +1381,17 @@ void EncodeManager::writeRects(const Region& changed, const PixelBuffer* pb,
 uint8_t EncodeManager::getEncoderType(const Rect& rect, const PixelBuffer *pb,
                                       Palette *pal, std::vector<uint8_t> &compressed,
                                       uint8_t *isWebp, uint8_t *fromCache,
-                                      const PixelBuffer *scaledpb, const Rect& scaledrect) const
+                                      const PixelBuffer *scaledpb, const Rect& scaledrect,
+                                      uint32_t &ms) const
 {
   struct RectInfo info;
   unsigned int maxColours = 256;
   PixelBuffer *ppb;
-  Encoder *encoder;
 
   bool useRLE;
   EncoderType type;
 
-  encoder = encoders[activeEncoders[encoderIndexedRLE]];
+  const Encoder *encoder = encoders[activeEncoders[encoderIndexedRLE]];
   if (maxColours > encoder->maxPaletteSize)
     maxColours = encoder->maxPaletteSize;
   encoder = encoders[activeEncoders[encoderIndexed]];
@@ -1226,54 +1429,66 @@ uint8_t EncodeManager::getEncoderType(const Rect& rect, const PixelBuffer *pb,
       type = encoderIndexed;
   }
 
-  if (scaledpb)
-    type = encoderFullColour;
+  if (scaledpb || conn->cp.qoiUsable())
+      type = encoderFullColour;
 
   *isWebp = 0;
   *fromCache = 0;
+  ms = 0;
   if (type == encoderFullColour) {
     uint32_t len;
     const void *data;
+    struct timeval start;
+    gettimeofday(&start, NULL);
 
-    if (encCache->enabled &&
-        (data = encCache->get(activeEncoders[encoderFullColour],
-                              rect.tl.x, rect.tl.y, rect.width(), rect.height(),
-                              len))) {
-      compressed.resize(len);
-      memcpy(&compressed[0], data, len);
-      *fromCache = 1;
+    if (video_mode_available) {
+        // nop, send this as a skip rect
+    } else if (encCache && encCache->enabled &&
+               (data = encCache->get(
+                    activeEncoders[encoderFullColour], rect.tl.x, rect.tl.y, rect.width(), rect.height(), len))) {
+        compressed.resize(len);
+        memcpy(&compressed[0], data, len);
+        *fromCache = 1;
     } else if (activeEncoders[encoderFullColour] == encoderTightWEBP && !webpTookTooLong) {
-      if (scaledpb) {
-        delete ppb;
-        ppb = preparePixelBuffer(scaledrect, scaledpb,
-                                 encoders[encoderTightWEBP]->flags & EncoderUseNativePF ?
-                                 false : true);
-      } else if (encoders[encoderTightWEBP]->flags & EncoderUseNativePF) {
-        delete ppb;
-        ppb = preparePixelBuffer(rect, pb, false);
-      }
+        if (scaledpb) {
+            delete ppb;
+            ppb = preparePixelBuffer(
+                scaledrect, scaledpb, encoders[encoderTightWEBP]->flags & EncoderUseNativePF ? false : true);
+        } else if (encoders[encoderTightWEBP]->flags & EncoderUseNativePF) {
+            delete ppb;
+            ppb = preparePixelBuffer(rect, pb, false);
+        }
 
-      ((TightWEBPEncoder *) encoders[encoderTightWEBP])->compressOnly(ppb,
-                                                                      scaledQuality(rect),
-                                                                      compressed,
-                                                                      videoDetected);
-      *isWebp = 1;
+        ((TightWEBPEncoder *) encoders[encoderTightWEBP])
+            ->compressOnly(ppb, scaledQuality(rect), compressed, videoDetected);
+        *isWebp = 1;
+    } else if (activeEncoders[encoderFullColour] == encoderTightQOI) {
+        if (scaledpb) {
+            delete ppb;
+            ppb = preparePixelBuffer(
+                scaledrect, scaledpb, encoders[encoderTightQOI]->flags & EncoderUseNativePF ? false : true);
+        } else if (encoders[encoderTightQOI]->flags & EncoderUseNativePF) {
+            delete ppb;
+            ppb = preparePixelBuffer(rect, pb, false);
+        }
+
+        ((TightQOIEncoder *) encoders[encoderTightQOI])
+            ->compressOnly(ppb, scaledQuality(rect), compressed, videoDetected);
     } else if (activeEncoders[encoderFullColour] == encoderTightJPEG || webpTookTooLong) {
-      if (scaledpb) {
-        delete ppb;
-        ppb = preparePixelBuffer(scaledrect, scaledpb,
-                                 encoders[encoderTightJPEG]->flags & EncoderUseNativePF ?
-                                 false : true);
-      } else if (encoders[encoderTightJPEG]->flags & EncoderUseNativePF) {
-        delete ppb;
-        ppb = preparePixelBuffer(rect, pb, false);
-      }
+        if (scaledpb) {
+            delete ppb;
+            ppb = preparePixelBuffer(
+                scaledrect, scaledpb, encoders[encoderTightJPEG]->flags & EncoderUseNativePF ? false : true);
+        } else if (encoders[encoderTightJPEG]->flags & EncoderUseNativePF) {
+            delete ppb;
+            ppb = preparePixelBuffer(rect, pb, false);
+        }
 
-      ((TightJPEGEncoder *) encoders[encoderTightJPEG])->compressOnly(ppb,
-                                                                      scaledQuality(rect),
-                                                                      compressed,
-                                                                      videoDetected);
+        ((TightJPEGEncoder *) encoders[encoderTightJPEG])
+            ->compressOnly(ppb, scaledQuality(rect), compressed, videoDetected);
     }
+
+    ms = msSince(&start);
   }
 
   delete ppb;
@@ -1289,14 +1504,23 @@ void EncodeManager::writeSubRect(const Rect& rect, const PixelBuffer *pb,
   PixelBuffer *ppb;
   Encoder *encoder;
 
-  encoder = startRect(rect, type, compressed.size() == 0, isWebp);
+  encoder = startRect(rect, type, compressed.size() == 0, isWebp ? STARTRECT_OVERRIDE_WEBP : STARTRECT_NO_OVERRIDE);
 
   if (compressed.size()) {
-    if (isWebp)
+    if (isWebp) {
       ((TightWEBPEncoder *) encoder)->writeOnly(compressed);
-    else
+      webpstats.area += rect.area();
+      webpstats.rects++;
+    } else if (encoders[encoderTightQOI]->isSupported()) {
+      ((TightQOIEncoder *) encoder)->writeOnly(compressed);
+      jpegstats.area += rect.area(); // Also QOI for now
+      jpegstats.rects++;
+    } else {
       ((TightJPEGEncoder *) encoder)->writeOnly(compressed);
-  } else {
+      jpegstats.area += rect.area();
+      jpegstats.rects++;
+    }
+    } else {
     if (encoder->flags & EncoderUseNativePF) {
       ppb = preparePixelBuffer(rect, pb, false);
     } else {
@@ -1307,7 +1531,7 @@ void EncodeManager::writeSubRect(const Rect& rect, const PixelBuffer *pb,
     delete ppb;
   }
 
-  endRect(isWebp);
+  endRect(isWebp ? STARTRECT_OVERRIDE_WEBP : STARTRECT_NO_OVERRIDE);
 }
 
 bool EncodeManager::checkSolidTile(const Rect& r, const rdr::U8* colourValue,
@@ -1627,4 +1851,8 @@ unsigned EncodeManager::scaledQuality(const Rect& rect) const {
   }
 
   return dynamic;
+}
+
+void EncodeManager::resetZlib() {
+  ((TightEncoder *) encoders[encoderTight])->resetZlib();
 }

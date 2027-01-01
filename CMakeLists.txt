@@ -16,11 +16,12 @@ include(CheckLibraryExists)
 include(CheckTypeSize)
 include(CheckCSourceCompiles)
 include(CheckCXXSourceCompiles)
+include(CheckCXXCompilerFlag)
 include(CheckCSourceRuns)
 
 include(CMakeMacroLibtoolFile)
 
-project(kasmvnc)
+project(kasmvnc LANGUAGES C CXX)
 set(VERSION 0.9)
 
 # The RC version must always be four comma-separated numbers
@@ -42,12 +43,6 @@ if(MSVC)
   message(FATAL_ERROR "KasmVNC cannot be built with Visual Studio.  Please use MinGW")
 endif()
 
-if(NOT BUILD_TIMESTAMP)
-  set(BUILD_TIMESTAMP "")
-  execute_process(COMMAND "date" "+%Y-%m-%d %H:%M" OUTPUT_VARIABLE BUILD_TIMESTAMP)
-  string(REGEX REPLACE "\n" "" BUILD_TIMESTAMP ${BUILD_TIMESTAMP})
-endif()
-
 # Default to optimised builds instead of debug ones. Our code has no bugs ;)
 # (CMake makes it fairly easy to toggle this back to Debug if needed)
 if(NOT CMAKE_BUILD_TYPE)
@@ -57,8 +52,6 @@ endif()
 message(STATUS "CMAKE_BUILD_TYPE = ${CMAKE_BUILD_TYPE}")
 
 message(STATUS "VERSION = ${VERSION}")
-message(STATUS "BUILD_TIMESTAMP = ${BUILD_TIMESTAMP}")
-add_definitions(-DBUILD_TIMESTAMP="${BUILD_TIMESTAMP}")
 
 message(STATUS "WWWDIR = ${DATA_DIR}/kasmvnc/www")
 add_definitions(-DWWWDIR="${DATA_DIR}/kasmvnc/www")
@@ -73,10 +66,10 @@ set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -UNDEBUG")
 
 # Make sure we get a sane C version
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu99")
+set(CMAKE_CXX_STANDARD 20)
 
 # Enable OpenMP
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fopenmp")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp")
 
 # Tell the compiler to be stringent
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wformat=2")
@@ -144,9 +137,19 @@ endif()
 # Check for zlib
 find_package(ZLIB REQUIRED)
 
+# Check for libpng
+find_package(PNG REQUIRED)
+
 # Check for libjpeg
 find_package(JPEG REQUIRED)
 
+find_package(Freetype REQUIRED)
+include_directories(${FREETYPE_INCLUDE_DIRS})
+
+# Staticly link libjpeg-turbo
+# Add library search paths for custom-built libjpeg-turbo in ~/.local
+link_directories("$ENV{HOME}/.local/lib" "$ENV{HOME}/.local/lib64")
+set(JPEG_LIBRARIES "-Wl,-Bstatic -lturbojpeg -Wl,-Bdynamic")
 # Warn if it doesn't seem to be the accelerated libjpeg that's found
 set(CMAKE_REQUIRED_LIBRARIES ${JPEG_LIBRARIES})
 set(CMAKE_REQUIRED_FLAGS -I${JPEG_INCLUDE_DIR})
@@ -208,6 +211,21 @@ if(ENABLE_PAM)
 endif()
 set(HAVE_PAM ${ENABLE_PAM})
 
+option(DEBUG_FFMPEG "Debug ffmpeg" OFF)
+option(KASMVNC_NATIVE_LAUNCHER "Build the native launcher for portable packages" OFF)
+option(KASMVNC_STATIC_FFMPEG "Link FFmpeg archives instead of loading FFmpeg with dlopen" OFF)
+option(KASMVNC_FFMPEG_ADAPTERS "Load FFmpeg 4.4/5.1/6.1/7.1/8/9 through isolated runtime ABI adapters" OFF)
+set(KASMVNC_FFMPEG_HEADERS_ROOT "/opt/kasm-ffmpeg-headers" CACHE PATH "Root of versioned FFmpeg installed headers")
+if(KASMVNC_FFMPEG_ADAPTERS AND KASMVNC_STATIC_FFMPEG)
+  message(FATAL_ERROR "Runtime FFmpeg adapters and static FFmpeg are mutually exclusive")
+endif()
+option(ENABLE_DEBUG_ENCODERS "Extended Debug output for encoders" ON)
+option(ENABLE_XDAMAGE "Enable XDamage" OFF)
+option(ATSPI_DEBUG "AT-SPI debug tracing in vncAtSpi.c" ON)
+
+# Check for SSE2
+check_cxx_compiler_flag(-msse2 COMPILER_SUPPORTS_SSE2)
+
 # Generate config.h and make sure the source finds it
 configure_file(config.h.in config.h)
 add_definitions(-DHAVE_CONFIG_H)
@@ -215,6 +233,20 @@ include_directories(${CMAKE_BINARY_DIR})
 
 include(cmake/StaticBuild.cmake)
 
+find_package(PkgConfig REQUIRED)
+if(KASMVNC_FFMPEG_ADAPTERS)
+  pkg_check_modules(FFMPEG REQUIRED libva)
+else()
+  pkg_check_modules(FFMPEG REQUIRED libavcodec libavformat libavutil libswscale libva)
+endif()
+if(KASMVNC_STATIC_FFMPEG)
+  include(cmake/StaticFFmpeg.cmake)
+  set(FFMPEG_INCLUDE_DIRS ${STATIC_FFMPEG_INCLUDE_DIRS})
+endif()
+include(cmake/StaticRuntime.cmake)
+include(cmake/StaticDesktop.cmake)
+
+add_subdirectory(third_party)
 add_subdirectory(common)
 
 if(WIN32)
@@ -227,11 +259,15 @@ else()
 endif()
 
 if(ENABLE_NLS)
-  add_subdirectory(po)
+    add_subdirectory(po)
 endif()
 
-add_subdirectory(tests)
+if (TESTS)
+    add_subdirectory(tests)
+endif()
 
+# Opt-in via its own option (KASMVNC_FFMPEG_ADAPTER_PROBE); see tests/ffmpeg/CMakeLists.txt.
+add_subdirectory(tests/ffmpeg)
 
 include(cmake/BuildPackages.cmake)
 

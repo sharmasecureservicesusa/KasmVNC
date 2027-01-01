@@ -36,7 +36,7 @@ namespace rfb {
   class SMsgHandler : public InputHandler {
   public:
     SMsgHandler();
-    virtual ~SMsgHandler();
+    ~SMsgHandler() override = default;
 
     // The following methods are called as corresponding messages are read.  A
     // derived class should override these methods as desired.  Note that for
@@ -54,9 +54,26 @@ namespace rfb {
     virtual void enableContinuousUpdates(bool enable,
                                          int x, int y, int w, int h) = 0;
 
-    virtual void sendStats() = 0;
+    void directMouseEvent(int dx, int dy, int buttonMask, int scrollX, int scrollY) override = 0;
+
+    void touchEvent(int x, int y, int type, uint32_t id) override = 0;
+
+    virtual void handleClipboardAnnounceBinary(const unsigned num, const char mimes[][32]);
+    virtual void clearBinaryClipboard();
+    virtual void addBinaryClipboard(const char mime[], const rdr::U8 *data,
+                                    const rdr::U32 len, const rdr::U32 id);
+
+    virtual void sendStats(const bool toClient = true) = 0;
+    virtual void sendNetworkStats() = 0;
+    virtual void sendSystemStats() = 0;
+    virtual void handleFrameStats(rdr::U32 all, rdr::U32 render) = 0;
+    virtual void keepAlive();
+    virtual void handleLatencyMeasurementRequest(uint32_t measurementId) = 0;
 
     virtual bool canChangeKasmSettings() const = 0;
+
+    virtual bool canReceiveClipboard() const = 0;
+    virtual bool acceptsUnixRelay(const char *name) const = 0;
 
     // InputHandler interface
     // The InputHandler methods will be called for the corresponding messages.
@@ -88,6 +105,17 @@ namespace rfb {
     // client wants the QEMU Extended Key Event extension. The default
     // handler will send a pseudo-rect back, signalling server support.
     virtual void supportsQEMUKeyEvent();
+
+    // supportsDirectMouse() is called the first time we detect that the
+    // client supports the direct mouse extension
+    virtual void supportsDirectMouse();
+    virtual void supportsTouchEvents();
+
+    virtual void webrtcSignal(rdr::U8 kind, rdr::U8 screenId, const char *payload, size_t len) {}
+
+    virtual void subscribeUnixRelay(const char *name) = 0;
+    virtual void unixRelay(const char *name, const rdr::U8 *buf, const unsigned len) = 0;
+      virtual void videoEncodersRequest(const std::vector<int32_t> &encoders) = 0;
 
     ConnParams cp;
   };

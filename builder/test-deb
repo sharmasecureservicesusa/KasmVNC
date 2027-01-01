@@ -2,13 +2,22 @@
 
 set -e
 
-cd "$(dirname "$0")"
-. ./os_ver_cli.sh
+cd "$(dirname "$0")/.."
+. ./builder/process_test_options.sh
+. ./builder/os_ver_cli.sh
+. ./builder/common.sh
 
-docker build --build-arg KASMVNC_PACKAGE_DIR="build/${os_codename}" \
-  -t kasmvnctester_${os}:$os_codename \
-  -f dockerfile.${os}_${os_codename}.deb.test .
-docker run -it -p 443:8443 --rm \
+tester_image="builder/kasmvnctester_${os}:$os_codename${build_tag_for_images}"
+docker build --build-arg KASMVNC_PACKAGE_DIR="builder/build/${os}_${os_codename}" \
+  --build-arg BUILD_DEBIAN_REVISION="$build_debian_revision" \
+  ${DISTRO_MIRROR:+--build-arg DISTRO_MIRROR="$DISTRO_MIRROR"} \
+  -t "$tester_image" \
+  -f "builder/dockerfile.${os}_${os_codename}${build_tag}.deb.test" .
+
+docker run -it -p "443:$VNC_PORT" --rm \
   -e KASMVNC_VERBOSE_LOGGING=$KASMVNC_VERBOSE_LOGGING \
   -e "VNC_USER=foo" -e "VNC_PW=foobar" \
-  kasmvnctester_${os}:$os_codename
+  -e "VNC_PORT=$VNC_PORT" \
+  $entrypoint_executable \
+  "$tester_image" \
+  $entrypoint_args

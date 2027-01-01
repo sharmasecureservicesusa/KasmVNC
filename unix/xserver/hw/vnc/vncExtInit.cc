@@ -17,11 +17,15 @@
  * USA.
  */
 
+#include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include <errno.h>
 
 #include <set>
 #include <string>
+#include <vector>
 
 #include <rfb/Configuration.h>
 #include <rfb/Logger_stdio.h>
@@ -29,24 +33,29 @@
 #include <rfb/util.h>
 #include <rfb/ServerCore.h>
 #include <rdr/HexOutStream.h>
-#include <rfb/LogWriter.h>
 #include <rfb/Hostname.h>
 #include <rfb/Region.h>
 #include <rfb/ledStates.h>
+#include <rfb/Watermark.h>
+#include <network/iceip.h>
 #include <network/TcpSocket.h>
 #include <network/UnixSocket.h>
 
+#include <rfb/encoders/EncoderProbe.h>
+#include "RandrGlue.h"
+#include "XorgGlue.h"
 #include "XserverDesktop.h"
+#include "vncAtSpi.h"
+#include "vncBlockHandler.h"
 #include "vncExtInit.h"
 #include "vncHooks.h"
-#include "vncBlockHandler.h"
 #include "vncSelection.h"
-#include "XorgGlue.h"
-#include "RandrGlue.h"
 #include "xorg-version.h"
 
 extern "C" {
 void vncSetGlueContext(int screenIndex);
+
+int wakeuppipe[2];
 }
 
 using namespace rfb;
@@ -63,6 +72,8 @@ void* vncFbptr[MAXSCREENS] = { 0, };
 int vncFbstride[MAXSCREENS];
 
 int vncInetdSock = -1;
+
+static std::vector<dlp_mimetype_t> dlp_mimetypes;
 
 struct CaseInsensitiveCompare {
   bool operator() (const std::string &a, const std::string &b) const {
@@ -89,7 +100,7 @@ rfb::IntParameter websocketPort("websocketPort", "websocket port to listen for",
 rfb::StringParameter cert("cert", "SSL pem cert to use for websocket connections", "");
 rfb::StringParameter certkey("key", "SSL pem key to use for websocket connections (if separate)", "");
 rfb::BoolParameter sslonly("sslOnly", "Require SSL for websockets", false);
-rfb::StringParameter basicauth("BasicAuth", "user:pass for HTTP basic auth for websockets", "");
+rfb::BoolParameter disablebasicauth("DisableBasicAuth", "Disable basic auth for websockets", false);
 rfb::StringParameter interface("interface",
                                "listen on the specified network address",
                                "all");
@@ -103,7 +114,7 @@ rfb::BoolParameter setPrimary("SetPrimary", "Set the PRIMARY as well "
                               "as the CLIPBOARD selection", true);
 rfb::BoolParameter sendPrimary("SendPrimary",
                                "Send the PRIMARY as well as the CLIPBOARD selection",
-                               true);
+                               false);
 
 static PixelFormat vncGetPixelFormat(int scrIdx)
 {
@@ -147,6 +158,38 @@ static void parseOverrideList(const char *text, ParamSet &out)
   }
 }
 
+static void parseClipTypes()
+{
+  char *str = strdup(Server::DLP_Clip_Types);
+  char * const origstr = str;
+
+  while (1) {
+    char *cur = strsep(&str, ",");
+    if (!cur)
+      break;
+    if (!cur[0])
+      continue;
+
+    // Hardcoded filters
+    if (!strcmp(cur, "TEXT") ||
+        !strcmp(cur, "STRING") ||
+        strstr(cur, "text/plain") ||
+        !strcmp(cur, "UTF8_STRING"))
+      continue;
+
+    struct dlp_mimetype_t m;
+    strncpy(m.mime, cur, sizeof(m.mime));
+    m.mime[sizeof(m.mime) - 1] = '\0';
+
+    dlp_mimetypes.push_back(m);
+
+    vlog.debug("Adding DLP binary mime type %s", m.mime);
+  }
+  vlog.debug("Total %lu binary mime types", dlp_mimetypes.size());
+
+  free(origstr);
+}
+
 void vncExtensionInit(void)
 {
   if (vncExtGeneration == vncGetServerGeneration()) {
@@ -163,6 +206,10 @@ void vncExtensionInit(void)
 
   vncAddExtension();
 
+  if (!initialised) {
+    parseClipTypes();
+    getPublicIP();
+  }
   vncSelectionInit();
 
   vlog.info("VNC extension running!");
@@ -186,6 +233,28 @@ void vncExtensionInit(void)
           dummyX < 16 ||
           dummyY < 16)
           vncFatalError("Invalid value to %s", Server::maxVideoResolution.getName());
+
+      if (!watermarkInit())
+          vncFatalError("Invalid watermark params");
+
+      pipe(wakeuppipe);
+      const int flags = fcntl(wakeuppipe[0], F_GETFL, 0);
+      fcntl(wakeuppipe[0], F_SETFL, flags | O_NONBLOCK);
+      vncSetNotifyFd(wakeuppipe[0], 0, true, false);
+
+      const int atspifd = vncAtSpiInit(vncGetDisplay());
+      if (atspifd >= 0)
+          vncSetNotifyFd(atspifd, 0, true, false);
+      else
+          vlog.error("Failed to start AT-SPI focus tracking");
+
+      unsigned i;
+      for (i = 0; i < MAX_UNIX_RELAYS; i++) {
+          if (unixrelays[i] == -1)
+              break;
+          vncSetNotifyFd(unixrelays[i], 0, true, false);
+          vlog.info("Listening to unix relay socket %s", unixrelaynames[i]);
+      }
 
       initialised = true;
     }
@@ -225,7 +294,7 @@ void vncExtensionInit(void)
           if (!noWebsocket)
             network::createWebsocketListeners(&listeners, websocketPort,
                                               localhostOnly ? "local" : addr,
-                                              sslonly, cert, certkey, basicauth, httpDir);
+                                              sslonly, cert, certkey, disablebasicauth, httpDir);
           else if (localhostOnly)
             network::createLocalTcpListeners(&listeners, port);
           else
@@ -244,6 +313,23 @@ void vncExtensionInit(void)
         CharArray desktopNameStr(desktopName.getData());
         PixelFormat pf = vncGetPixelFormat(scr);
 
+        std::vector<std::string_view> parsed_codecs;
+        const char *codec_cli_arg = Server::videoCodec;
+        if (codec_cli_arg[0]) {
+            parsed_codecs = SupportedVideoEncoders::parse(codec_cli_arg);
+            std::erase_if(parsed_codecs, [](const auto &codec) {
+                const auto not_supported = !SupportedVideoEncoders::is_supported(codec);
+                if (not_supported) {
+                    std::string str{codec};
+                    vlog.info("Unknown codec %s skipped", str.c_str());
+                }
+                return not_supported;
+            });
+        }
+
+        const char *dri_node = Server::driNode;
+        const auto &probe = video_encoders::EncoderProbe::get(FFmpeg::get(), parsed_codecs, dri_node && strlen(dri_node) > 0 ? dri_node : nullptr);
+
         vncSetGlueContext(scr);
         desktop[scr] = new XserverDesktop(scr,
                                           listeners,
@@ -252,7 +338,8 @@ void vncExtensionInit(void)
                                           vncGetScreenWidth(),
                                           vncGetScreenHeight(),
                                           vncFbptr[scr],
-                                          vncFbstride[scr]);
+                                          vncFbstride[scr],
+                                          probe);
         vlog.info("created VNC server for screen %d", scr);
 
         if (scr == 0 && vncInetdSock != -1 && listeners.empty()) {
@@ -315,10 +402,30 @@ void vncUpdateDesktopName(void)
     desktop[scr]->setDesktopName(desktopName);
 }
 
-void vncServerCutText(const char *text, size_t len)
+void vncAnnounceClipboard(int available)
 {
   for (int scr = 0; scr < vncGetScreenCount(); scr++)
-    desktop[scr]->serverCutText(text, len);
+    desktop[scr]->announceClipboard(available);
+}
+
+void vncSendBinaryClipboardData(const char* mime, const unsigned char *data,
+                                const unsigned len)
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++)
+    desktop[scr]->sendBinaryClipboardData(mime, data, len);
+}
+
+void vncGetBinaryClipboardData(const char *mime, const unsigned char **ptr,
+                               unsigned *len)
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++)
+    desktop[scr]->getBinaryClipboardData(mime, ptr, len);
+}
+
+void vncClearBinaryClipboardData()
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++)
+    desktop[scr]->clearBinaryClipboardData();
 }
 
 int vncConnectClient(const char *addr)
@@ -418,6 +525,11 @@ void vncSetCursor(int width, int height, int hotX, int hotY,
     desktop[scr]->setCursor(width, height, hotX, hotY, rgbaData);
 }
 
+void vncSetCursorPos(int scrIdx, int x, int y)
+{
+  desktop[scrIdx]->setCursorPos(x, y, true);
+}
+
 void vncPreScreenResize(int scrIdx)
 {
   // We need to prevent the RFB core from accessing the framebuffer
@@ -468,4 +580,14 @@ int vncOverrideParam(const char *nameAndValue)
     return 0;
 
   return rfb::Configuration::setParam(nameAndValue);
+}
+
+unsigned dlp_num_mimetypes()
+{
+  return dlp_mimetypes.size();
+}
+
+const char *dlp_get_mimetype(const unsigned i)
+{
+  return dlp_mimetypes[i].mime;
 }

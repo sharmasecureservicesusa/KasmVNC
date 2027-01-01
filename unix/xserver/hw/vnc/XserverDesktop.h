@@ -37,6 +37,7 @@
 #include <rfb/VNCServerST.h>
 #include <unixcommon.h>
 #include "Input.h"
+#include <rfb/encoders/EncoderProbe.h>
 
 namespace rfb {
   class VNCServerST;
@@ -52,7 +53,7 @@ public:
   XserverDesktop(int screenIndex,
                  std::list<network::SocketListener*> listeners_,
                  const char* name, const rfb::PixelFormat &pf,
-                 int width, int height, void* fbptr, int stride);
+                 int width, int height, void* fbptr, int stride, const rfb::video_encoders::EncoderProbe &probe);
   virtual ~XserverDesktop();
 
   // methods called from X server code
@@ -60,12 +61,20 @@ public:
   void unblockUpdates();
   void setFramebuffer(int w, int h, void* fbptr, int stride);
   void refreshScreenLayout();
+  void requestClipboard();
+  void clearLocalClipboards();
+  void announceClipboard(bool available);
+  void clearBinaryClipboardData();
+  void sendBinaryClipboardData(const char* mime, const unsigned char *data,
+                               const unsigned len);
+  void getBinaryClipboardData(const char *mime, const unsigned char **ptr,
+                              unsigned *len);
   void bell();
   void setLEDState(unsigned int state);
-  void serverCutText(const char* str, int len);
   void setDesktopName(const char* name);
   void setCursor(int width, int height, int hotX, int hotY,
                  const unsigned char *rgbaData);
+  void setCursorPos(int x, int y, bool warped);
   void add_changed(const rfb::Region &region);
   void add_copied(const rfb::Region &dest, const rfb::Point &delta);
   void handleSocketEvent(int fd, bool read, bool write);
@@ -86,11 +95,18 @@ public:
                          const char* rejectMsg=0);
 
   // rfb::SDesktop callbacks
-  virtual void pointerEvent(const rfb::Point& pos, int buttonMask);
+  virtual void pointerEvent(const rfb::Point& pos, int buttonMask,
+                            const bool skipClick, const bool skipRelease, int scrollX = 0, int scrollY = 0);
+  void directMouseEvent(int dx, int dy, int buttonMask, int scrollX, int scrollY) override;
+  void touchEvent(int x, int y, int type, uint32_t id) override;
+  void announceTextInputFocus(const TapFocusInfo& info);
+  void announceTextInputFields(const TextInputFields &fields);
+  virtual rfb::Point directMouseEventWithPosition(int dx, int dy, int buttonMask, int scrollX, int scrollY);
   virtual void keyEvent(rdr::U32 keysym, rdr::U32 keycode, bool down);
-  virtual void clientCutText(const char* str, int len);
   virtual unsigned int setScreenLayout(int fb_width, int fb_height,
                                        const rfb::ScreenSet& layout);
+  virtual void handleClipboardAnnounce(bool available);
+  virtual void handleClipboardAnnounceBinary(const unsigned num, const char mimes[][32]);
 
   // rfb::PixelBuffer callbacks
   virtual void grabRegion(const rfb::Region& r);
@@ -99,6 +115,9 @@ public:
   virtual rfb::VNCServerST::queryResult queryConnection(network::Socket* sock,
                                                         const char* userName,
                                                         char** reason);
+
+  virtual void receivedUnixRelayData(const char name[], const unsigned char *buf,
+                                     const unsigned len);
 
 protected:
   bool handleListenerEvent(int fd,
@@ -126,5 +145,9 @@ private:
   OutputIdMap outputIdMap;
 
   rfb::Point oldCursorPos;
+
+  bool resizing;
+
+  uint8_t unixbuf[1024 * 1024];
 };
 #endif
